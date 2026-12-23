@@ -32,7 +32,7 @@ jobs:
       run:
         working-directory: backend
     env:
-      AEGIS_TEST_DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
+      AEGIS_IT_DATABASE_URL: postgresql://postgres:test@localhost:5432/postgres
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -70,6 +70,8 @@ jobs:
           - { name: api, file: backend/Dockerfile.api, context: backend }
           - { name: runner, file: backend/Dockerfile.runner, context: backend }
           - { name: testbed-agent, file: backend/Dockerfile.testbed-agent, context: . }
+          - { name: proxy, file: infra/local/proxy/Dockerfile, context: . }
+          - { name: web, file: frontend/Dockerfile, context: frontend }
     steps:
       - uses: actions/checkout@v4
       - uses: docker/setup-buildx-action@v3

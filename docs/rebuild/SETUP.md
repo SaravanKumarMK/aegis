@@ -94,8 +94,9 @@ cd backend
 cd ../frontend && npm run test && npm run build
 ```
 
-Integration tests need a Postgres URL in `AEGIS_TEST_DATABASE_URL` and skip
-without one.
+Integration tests read a Postgres URL from `AEGIS_IT_DATABASE_URL` and skip
+when it cannot be reached. They drop and recreate the `public` schema, so point
+them only at a throwaway database, never the one compose runs.
 
 ## Evaluation
 
