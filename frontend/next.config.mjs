@@ -2,7 +2,7 @@
 // into the bundle and no CORS to configure. The proxy target is read when the
 // config loads (build time on Vercel), so set AEGIS_API_URL in the project
 // settings, not only at runtime.
-const apiUrl = (process.env.AEGIS_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
+const apiUrl = (process.env.AEGIS_API_URL || 'http://localhost:8300').replace(/\/+$/, '');
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {

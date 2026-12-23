@@ -20,7 +20,7 @@ Every platform screen has the status strip and the offline and busy banners.
 
 ```bash
 npm ci
-npm run dev                       # proxies /api to http://localhost:8000
+npm run dev                       # proxies /api to http://localhost:8300
 AEGIS_API_URL=http://localhost:8010 npm run dev   # or any other API
 ```
 
@@ -36,7 +36,7 @@ PORT=8010 npm run mock-api                # if 8000 is taken
 ## Data
 
 The browser calls only same-origin `/api/*`. `next.config.mjs` rewrites it to
-`${AEGIS_API_URL}/api/*` (default `http://localhost:8000`), so there is no CORS and no
+`${AEGIS_API_URL}/api/*` (default `http://localhost:8300`), so there is no CORS and no
 API origin in the bundle. The value is read when the config loads, which on Vercel is
 build time: set `AEGIS_API_URL` in the project settings and redeploy after changing it.
 

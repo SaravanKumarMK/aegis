@@ -44,7 +44,7 @@ Design: [docs/rebuild/DESIGN.md](docs/rebuild/DESIGN.md). Setup:
 start-aegis.bat
 ```
 
-Then open http://localhost:3000. `stop-aegis.bat` stops everything.
+Then open http://localhost:3300. `stop-aegis.bat` stops everything.
 
 ## Licences
 
