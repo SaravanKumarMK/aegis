@@ -203,8 +203,9 @@ an instruction that it is data. Budgets are enforced by the orchestrator.
 LLM: Gemini REST `v1beta/models/{model}:generateContent`, header
 `x-goog-api-key`, `generationConfig.responseMimeType=application/json` and
 `responseJsonSchema`. 429/5xx -> full-jitter backoff, emits a `model_wait`
-event. Default model `gemini-3.8-flash`, fallback `gemini-3.5-flash-lite`
-(both listed free of charge on 2026-12-23).
+event. Default model `gemini-3.5-flash-lite` (1.6 s per call measured 2026-12-24), fallback
+`gemini-4-hydrogen`. `gemini-3.8-flash` returned server errors on the free tier that day
+(all listed free of charge on 2026-12-23).
 
 ## 9. Frontend
 
