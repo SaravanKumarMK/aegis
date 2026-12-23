@@ -74,7 +74,8 @@ async def test_happy_path_reaches_awaiting_approval_without_applying() -> None:
     assert [(e["id"], e["source"]) for e in diag["evidence"]] == [
         ("ev_4", "logs:worker"), ("ev_5", f"file:{FILE}")]
 
-    assert store.model_calls == len(llm.calls) == 6
+    # +1: the breaker's possible model use is charged before the break
+    assert store.model_calls == len(llm.calls) + 1 == 7
     kinds = {e["kind"] for e in store.events}
     assert {"stage", "step", "tool", "result", "thought"} <= kinds
     stages = [e["detail"]["stage"] for e in store.events if e["kind"] == "stage"]
@@ -259,7 +260,7 @@ async def test_model_unavailable_fails_with_plain_reason() -> None:
 
 
 async def test_budget_exhaustion_stops_before_the_call_is_made() -> None:
-    tb, store = FakeTestbed(), FakeStore(cap=2)
+    tb, store = FakeTestbed(), FakeStore(cap=3)  # one unit goes to the breaker reservation
     llm = ScriptedLLM(happy_script())
     await investigate(tb, store, llm)
     assert len(llm.calls) == 2  # the third call was refused before reaching the model
@@ -304,3 +305,9 @@ async def test_model_wait_events_are_narrated() -> None:
     await investigate(tb, store, WaitingLLM(happy_script()))
     waits = [e for e in store.events if e["kind"] == "model_wait"]
     assert waits[0]["message"] == "Waiting for the model (rate limited), retrying in 8 s."
+
+
+async def test_spent_budget_tells_the_breaker_not_to_use_the_model() -> None:
+    tb, store = FakeTestbed(), FakeStore(cap=0)
+    await investigate(tb, store, ScriptedLLM(happy_script()))
+    assert ("break_app", False) in tb.calls

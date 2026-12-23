@@ -151,7 +151,7 @@ async def _break(deps: Deps, n: Narrator, run_id: str) -> None:
     # the day first; once either cap is spent the breaker uses mutations only.
     try:
         await deps.store.count_model_call(run_id)
-        allow_llm = deps.llm is not None
+        allow_llm = True
     except ModelUnavailable:
         allow_llm = False
     result = await deps.testbed.break_app(run_id, allow_llm=allow_llm)
