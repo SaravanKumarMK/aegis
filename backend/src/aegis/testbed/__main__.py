@@ -27,7 +27,8 @@ def breaker_llm() -> LLM | None:
     if not key:
         return None
     model = os.environ.get("AEGIS_GEMINI_MODEL", "").strip() or BREAK_MODEL
-    return GeminiLLM(api_key=key, model=model, fallback_model=None, max_retries=0)
+    return GeminiLLM(api_key=key, model=model, fallback_model=None, max_retries=0,
+                     max_requests=1)
 
 
 def main() -> None:

@@ -219,6 +219,18 @@ async def test_budget_counts_every_http_request_including_retries_and_fallback()
         )
 
 
+@respx.mock
+async def test_request_ceiling_stops_schema_step_downs_and_re_asks() -> None:
+    # The breaker is charged one model unit, so a refused schema dialect must not
+    # turn into two more requests.
+    route = respx.post(URL).mock(return_value=error(400))
+    llm = GeminiLLM(api_key=KEY, model=PRIMARY, fallback_model=None, max_retries=0,
+                    max_requests=1, sleep=Waits().sleep)
+    with pytest.raises(ModelUnavailable):
+        await llm.generate_json(system="s", prompt="p", schema=SCHEMA, purpose="break")
+    assert route.call_count == 1
+
+
 # --------------------------------------------------------------------------- #
 # factory and smoke                                                            #
 # --------------------------------------------------------------------------- #

@@ -80,6 +80,7 @@ class GeminiLLM:
         max_total_wait_s: float = 150.0,
         base_delay_s: float = 2.0,
         max_delay_s: float = 30.0,
+        max_requests: int | None = None,
         sleep: Sleep = asyncio.sleep,
     ) -> None:
         if not api_key.strip():
@@ -94,6 +95,10 @@ class GeminiLLM:
         self._max_total_wait_s = max_total_wait_s
         self._base_delay_s = base_delay_s
         self._max_delay_s = max_delay_s
+        # A hard ceiling on HTTP requests per model per call, step-downs and
+        # bad-JSON re-asks included. The breaker sets 1 so a break job costs
+        # exactly the one model unit the control plane reserved for it.
+        self._max_requests = max_requests
         self._sleep = sleep
         self._mode: dict[str, int] = {}
         # For the smoke check and diagnostics: which model answered last, and
@@ -174,7 +179,11 @@ class GeminiLLM:
         started = time.monotonic()
         slept = 0.0
         tries = 0
+        sent = 0
         while True:
+            if self._max_requests is not None and sent >= self._max_requests:
+                raise _ModelFailed(f"request ceiling of {self._max_requests} reached")
+            sent += 1
             mode = _SCHEMA_MODES[self._mode.get(model, 0)]
             body = self._body(system, prompt, schema, mode)
             hint = 0.0
