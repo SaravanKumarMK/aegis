@@ -1,0 +1,176 @@
+@import 'tailwindcss';
+/* The root .gitignore ignores logs/ folders, so Tailwind would skip the /logs route. */
+@source './(platform)/logs';
+
+/* Tokens. Colour carries meaning only through the seven status signals; the
+   rest of the interface stays ink on cool paper so the status always stands out. */
+:root {
+  --paper: #f2f4f1;
+  --panel: #ffffff;
+  --ink: #121a17;
+  --muted: #4a5751;
+  --line: #d7ddd8;
+  --soft: #e7ebe7;
+
+  --healthy: #1d7a4b;
+  --broken: #c2331f;
+  --investigating: #9a5800;
+  --approval: #5b3fc4;
+  --fixing: #1f5fbf;
+  --failed: #9e1f1f;
+  --idle: #4a5751;
+
+  --add-bg: #e3f3e8;
+  --del-bg: #fbe5e1;
+  --focus: #1f5fbf;
+}
+
+@theme inline {
+  --color-paper: var(--paper);
+  --color-panel: var(--panel);
+  --color-ink: var(--ink);
+  --color-muted: var(--muted);
+  --color-line: var(--line);
+  --color-soft: var(--soft);
+  --color-healthy: var(--healthy);
+  --color-broken: var(--broken);
+  --color-investigating: var(--investigating);
+  --color-approval: var(--approval);
+  --color-fixing: var(--fixing);
+  --color-failed: var(--failed);
+
+  --font-sans: 'OpenAI Sans', 'Söhne', var(--font-inter), ui-sans-serif, system-ui, sans-serif;
+  --font-display: 'SF Pro Display', -apple-system, BlinkMacSystemFont, var(--font-inter-display), 'Helvetica Neue',
+    sans-serif;
+  --font-mono: ui-monospace, 'SF Mono', 'JetBrains Mono', Menlo, monospace;
+}
+
+@layer base {
+html {
+  background: var(--paper);
+  color: var(--ink);
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  font-family: var(--font-sans);
+  font-size: 1rem;
+  line-height: 1.55;
+  background: var(--paper);
+  -webkit-font-smoothing: antialiased;
+}
+
+h1,
+h2,
+h3 {
+  font-family: var(--font-display);
+  letter-spacing: -0.02em;
+  line-height: 1.12;
+  font-weight: 600;
+  text-wrap: balance;
+}
+
+:focus-visible {
+  outline: 3px solid var(--focus);
+  outline-offset: 2px;
+  border-radius: 6px;
+}
+}
+
+@layer components {
+/* Buttons: one primary per screen, in ink, so the status band keeps the colour. */
+.btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.5rem;
+  min-height: 2.75rem;
+  padding: 0 1.25rem;
+  border-radius: 999px;
+  font-weight: 550;
+  border: 1px solid var(--ink);
+  transition:
+    background-color 140ms,
+    color 140ms,
+    transform 140ms;
+}
+.btn:active:not(:disabled) {
+  transform: translateY(1px);
+}
+.btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+.btn-primary {
+  background: var(--ink);
+  color: var(--paper);
+}
+.btn-primary:hover:not(:disabled) {
+  background: #2a3833;
+}
+.btn-quiet {
+  background: transparent;
+  color: var(--ink);
+  border-color: var(--line);
+}
+.btn-quiet:hover:not(:disabled) {
+  border-color: var(--ink);
+}
+
+.panel {
+  background: var(--panel);
+  border: 1px solid var(--line);
+  border-radius: 14px;
+}
+
+.diff {
+  font-family: var(--font-mono);
+  font-size: 0.8125rem;
+  line-height: 1.6;
+  overflow-x: auto;
+  white-space: pre;
+  tab-size: 4;
+}
+
+.link {
+  text-decoration: underline;
+  text-underline-offset: 3px;
+  text-decoration-thickness: 1px;
+}
+.link:hover {
+  text-decoration-thickness: 2px;
+}
+
+}
+
+/* Landing: the seven states light up once, in order. */
+@keyframes light {
+  from {
+    opacity: 0.25;
+    transform: translateY(4px);
+  }
+  to {
+    opacity: 1;
+    transform: none;
+  }
+}
+.chip-seq > li {
+  animation: light 500ms ease-out both;
+}
+@keyframes pulse {
+  50% {
+    opacity: 0.4;
+  }
+}
+.pulse {
+  animation: pulse 1.6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation: none !important;
+    transition: none !important;
+  }
+}

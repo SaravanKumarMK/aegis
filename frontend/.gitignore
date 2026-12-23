@@ -1,0 +1,2 @@
+# The root .gitignore ignores every logs/ directory; the /logs route is source.
+!/src/app/(platform)/logs/

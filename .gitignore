@@ -43,7 +43,7 @@ graphify-out/
 !graphify-out/.gitkeep
 
 # ---- local runtime state ----
-logs/
+/logs/
 *.log
 tmp/
 .DS_Store

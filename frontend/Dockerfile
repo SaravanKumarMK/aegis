@@ -14,29 +14,12 @@ WORKDIR /app
 COPY --from=deps /app/node_modules ./node_modules
 COPY . .
 
-# NEXT_PUBLIC_* values are inlined at build time, so they must be present here
-# rather than only at runtime. These identify the project; they do not authorize.
-# next.config.mjs emits standalone output only when asked. It is a self-hosting
-# mode - a managed platform builds its own serverless output and never reads
-# .next/standalone - so the image build is the one place that opts in.
+# next.config.mjs reads AEGIS_API_URL when the build loads it, so the /api
+# proxy target is fixed at build time. standalone output is opted into here only.
 ARG BUILD_STANDALONE=1
-ARG NEXT_PUBLIC_API_BASE_URL
-ARG NEXT_PUBLIC_AEGIS_ENV
-ARG NEXT_PUBLIC_FIREBASE_API_KEY
-ARG NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN
-ARG NEXT_PUBLIC_FIREBASE_PROJECT_ID
-ARG NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET
-ARG NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID
-ARG NEXT_PUBLIC_FIREBASE_APP_ID
+ARG AEGIS_API_URL=http://api:8000
 ENV BUILD_STANDALONE=$BUILD_STANDALONE \
-    NEXT_PUBLIC_API_BASE_URL=$NEXT_PUBLIC_API_BASE_URL \
-    NEXT_PUBLIC_AEGIS_ENV=$NEXT_PUBLIC_AEGIS_ENV \
-    NEXT_PUBLIC_FIREBASE_API_KEY=$NEXT_PUBLIC_FIREBASE_API_KEY \
-    NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN=$NEXT_PUBLIC_FIREBASE_AUTH_DOMAIN \
-    NEXT_PUBLIC_FIREBASE_PROJECT_ID=$NEXT_PUBLIC_FIREBASE_PROJECT_ID \
-    NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET=$NEXT_PUBLIC_FIREBASE_STORAGE_BUCKET \
-    NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID=$NEXT_PUBLIC_FIREBASE_MESSAGING_SENDER_ID \
-    NEXT_PUBLIC_FIREBASE_APP_ID=$NEXT_PUBLIC_FIREBASE_APP_ID \
+    AEGIS_API_URL=$AEGIS_API_URL \
     NEXT_TELEMETRY_DISABLED=1
 
 RUN npm run build

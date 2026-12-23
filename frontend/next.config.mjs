@@ -1,34 +1,22 @@
-// The deployed API origin. A production Vercel build that was never given
-// NEXT_PUBLIC_API_BASE_URL - or was given a localhost value copied from a dev
-// .env - would otherwise ship a bundle that calls the visitor's own machine,
-// and every sign-in would fail at the first API call. An explicit, non-local
-// value in the Vercel project always wins.
-const DEPLOYED_API_BASE_URL = 'https://d2schpsj5u9197.cloudfront.net';
-const configuredApi = process.env.NEXT_PUBLIC_API_BASE_URL;
-const apiBaseUrl =
-  process.env.VERCEL_ENV === 'production' &&
-  (!configuredApi || /localhost|127\.0\.0\.1/.test(configuredApi))
-    ? DEPLOYED_API_BASE_URL
-    : configuredApi;
+// The browser only ever calls same-origin /api, so there is no API origin baked
+// into the bundle and no CORS to configure. The proxy target is read when the
+// config loads (build time on Vercel), so set AEGIS_API_URL in the project
+// settings, not only at runtime.
+const apiUrl = (process.env.AEGIS_API_URL || 'http://localhost:8000').replace(/\/+$/, '');
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
   reactStrictMode: true,
-  env: apiBaseUrl ? { NEXT_PUBLIC_API_BASE_URL: apiBaseUrl } : {},
-  // standalone emits a minimal server bundle, which keeps the runtime image
-  // small and free of the full node_modules tree. It is a self-hosting mode:
-  // a managed platform builds its own serverless output and never reads
-  // .next/standalone, so emitting it there is pure build cost. The Dockerfile
-  // opts in explicitly; every other build leaves it off.
+  // standalone is a self-hosting mode used only by the Dockerfile; Vercel builds
+  // its own output and never reads .next/standalone.
   output: process.env.BUILD_STANDALONE === '1' ? 'standalone' : undefined,
   poweredByHeader: false,
-  // ESLint runs during the build. It was previously skipped, which meant a
-  // green build said nothing about lint - and since the repository had no
-  // ESLint config at all, nothing was checking these files anywhere.
+  // A green build must mean lint and types passed.
   eslint: { ignoreDuringBuilds: false },
-  // The same reasoning for types: a build that ignores type errors is a build
-  // that ships them.
   typescript: { ignoreBuildErrors: false },
+  async rewrites() {
+    return [{ source: '/api/:path*', destination: `${apiUrl}/api/:path*` }];
+  },
   async headers() {
     return [
       {
@@ -37,6 +25,7 @@ const nextConfig = {
           { key: 'X-Content-Type-Options', value: 'nosniff' },
           { key: 'X-Frame-Options', value: 'DENY' },
           { key: 'Referrer-Policy', value: 'strict-origin-when-cross-origin' },
+          { key: 'Permissions-Policy', value: 'camera=(), microphone=(), geolocation=()' },
         ],
       },
     ];
