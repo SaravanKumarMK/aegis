@@ -121,7 +121,7 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--testbed", required=True, choices=["voting", "boutique"])
     ap.add_argument("--runs", type=int, default=10)
-    ap.add_argument("--api", default="http://localhost:8000")
+    ap.add_argument("--api", default="http://localhost:8300")
     args = ap.parse_args()
     RESULTS.mkdir(exist_ok=True)
     out = RESULTS / f"{args.testbed}.jsonl"

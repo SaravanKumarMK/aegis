@@ -80,8 +80,10 @@ services:
   testbed-agent:
     <<: *env
     build:
-      context: backend
-      dockerfile: Dockerfile.testbed-agent
+      # Repo root: the image carries testbeds/ as pristine sources. The
+      # allow-list in backend/Dockerfile.testbed-agent.dockerignore applies.
+      context: .
+      dockerfile: backend/Dockerfile.testbed-agent
     # The only service with the Docker socket. Not published: the API and the
     # runner reach it on the compose network, visitors only via the proxy's
     # signed /agent route.
