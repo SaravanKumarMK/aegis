@@ -51,6 +51,10 @@ async def break_it(request: Request, deps: ApiDeps = Depends(get_deps)) -> dict[
         current = await deps.repo.get_run(sess["current_run_id"])
         if current and RunStatus(current["status"]) not in TERMINAL:
             raise DomainError("a run is already in progress", code="RUN_ACTIVE")
+    # A queued reset (for example from the previous holder's expiry) would tear
+    # the testbed down under the new run, so refuse until it has finished.
+    if await deps.repo.has_pending_job("reset"):
+        raise DomainError("The demo is being reset. Try again in a moment", code="RESETTING")
     state = await deps.testbed.state()
     if state.active is None or state.phase.value != "running":
         raise DomainError("Start the app and wait until it is running", code="NOT_RUNNING")

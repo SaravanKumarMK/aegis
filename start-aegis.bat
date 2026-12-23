@@ -23,6 +23,14 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  $k='k1:' + ([Convert]::ToBase64String($b).TrimEnd('=').Replace('+','-').Replace('/','_'));" ^
   "  $lines=@($lines | Where-Object { $_ -notmatch '^AEGIS_SIGNING_KEYS=' }) + ('AEGIS_SIGNING_KEYS=' + $k);" ^
   "  Set-Content -LiteralPath $p -Value $lines -Encoding ascii; Write-Output '[aegis] Generated a signing key in .env' }"
+rem Random Postgres password, only written when empty.
+powershell -NoProfile -ExecutionPolicy Bypass -Command ^
+  "$p='.env'; $lines=@(Get-Content -LiteralPath $p);" ^
+  "if (-not ($lines | Where-Object { $_ -match '^POSTGRES_PASSWORD=\S' })) {" ^
+  "  $b=New-Object byte[] 24; [Security.Cryptography.RandomNumberGenerator]::Create().GetBytes($b);" ^
+  "  $k=([Convert]::ToBase64String($b).TrimEnd('=').Replace('+','-').Replace('/','_'));" ^
+  "  $lines=@($lines | Where-Object { $_ -notmatch '^POSTGRES_PASSWORD=' }) + ('POSTGRES_PASSWORD=' + $k);" ^
+  "  Set-Content -LiteralPath $p -Value $lines -Encoding ascii; Write-Output '[aegis] Generated a Postgres password in .env' }"
 if errorlevel 1 (
   echo [aegis] Could not prepare .env
   exit /b 1

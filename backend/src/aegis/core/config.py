@@ -34,6 +34,9 @@ class Settings(BaseSettings):
     runner_url: str = Field("", alias="AEGIS_RUNNER_URL")
     public_testbed_url: str = Field("http://localhost:8090", alias="AEGIS_PUBLIC_TESTBED_URL")
     allowed_origins: str = Field("http://localhost:3300", alias="AEGIS_ALLOWED_ORIGINS")
+    # Proxies that append to X-Forwarded-For in front of the API. 0 locally (the
+    # Next.js dev rewrite is on the same host); set it for the cloud chain.
+    trusted_proxy_hops: int = Field(0, ge=0, le=5, alias="AEGIS_TRUSTED_PROXY_HOPS")
 
     session_idle_s: int = Field(900, ge=60, alias="AEGIS_SESSION_IDLE_S")
     daily_demo_cap: int = Field(20, ge=0, alias="AEGIS_DAILY_DEMO_CAP")

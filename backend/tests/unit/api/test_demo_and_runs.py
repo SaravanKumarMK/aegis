@@ -233,3 +233,13 @@ def test_unknown_run_uses_the_error_envelope(api: Api) -> None:
     resp = api.client.get("/api/runs/run_missing")
     assert resp.status_code == 404
     assert resp.json() == {"error": {"code": "NOT_FOUND", "message": "No such run"}}
+
+
+def test_break_is_refused_while_a_reset_is_pending(api: Api) -> None:
+    # A queued reset would tear the testbed down under the new run.
+    api.dispatcher.repo = api.repo
+    h = api.session()
+    api.client.post("/api/demo/reset", headers=h)
+    resp = api.client.post("/api/demo/break", headers=h)
+    assert resp.status_code == 409 and resp.json()["error"]["code"] == "RESETTING"
+    assert not [j for j in api.dispatcher.jobs if j[0] == "investigate"]

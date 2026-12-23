@@ -17,10 +17,10 @@ services:
     image: pgvector/pgvector:pg16
     environment:
       POSTGRES_USER: aegis
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-aegis-local}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env, start-aegis.bat generates one}
       POSTGRES_DB: aegis
     ports:
-      - "${AEGIS_PG_PORT:-55433}:5432"
+      - "127.0.0.1:${AEGIS_PG_PORT:-55433}:5432"  # loopback only
     volumes:
       - aegis-pg:/var/lib/postgresql/data
     healthcheck:
@@ -38,7 +38,7 @@ services:
       dockerfile: Dockerfile.api
     environment:
       AEGIS_RUNTIME: local
-      AEGIS_DATABASE_URL: postgresql://aegis:${POSTGRES_PASSWORD:-aegis-local}@postgres:5432/aegis
+      AEGIS_DATABASE_URL: postgresql://aegis:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env, start-aegis.bat generates one}@postgres:5432/aegis
       AEGIS_TESTBED_AGENT_URL: http://testbed-agent:8002
       AEGIS_RUNNER_URL: http://runner:8001
       AEGIS_PUBLIC_TESTBED_URL: ${AEGIS_PUBLIC_TESTBED_URL:-http://localhost:8090}
@@ -64,7 +64,7 @@ services:
     command: ["uvicorn", "--factory", "aegis.runner.app:app", "--host", "0.0.0.0", "--port", "8001"]
     environment:
       AEGIS_RUNTIME: local
-      AEGIS_DATABASE_URL: postgresql://aegis:${POSTGRES_PASSWORD:-aegis-local}@postgres:5432/aegis
+      AEGIS_DATABASE_URL: postgresql://aegis:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD in .env, start-aegis.bat generates one}@postgres:5432/aegis
       AEGIS_TESTBED_AGENT_URL: http://testbed-agent:8002
     depends_on:
       postgres:

@@ -29,13 +29,19 @@ def _error(status_code: int, code: str, message: str) -> JSONResponse:
                         content={"error": {"code": code, "message": message}})
 
 
-def client_ip(request: Request) -> str:
-    # shortcut: trusts the first X-Forwarded-For hop, which Vercel's rewrite sets
-    # to the visitor; a spoofed value only lands in the bounded map. Upgrade to
-    # a trusted-hop count if the API is ever exposed without Vercel in front.
-    fwd = request.headers.get("x-forwarded-for", "")
-    if fwd:
-        return fwd.split(",")[0].strip()[:64]
+def client_ip(request: Request, trusted_hops: int = 0) -> str:
+    """The visitor's address for rate limiting.
+
+    X-Forwarded-For is client-controlled except for the entries appended by
+    proxies we run behind. With ``trusted_hops`` = N (Vercel, then Cloud Run's
+    front end), the client is the Nth entry from the right; anything to its left
+    could be forged. With 0 the header is ignored and the TCP peer is used.
+    """
+    if trusted_hops > 0:
+        hops = [h.strip() for h in request.headers.get("x-forwarded-for", "").split(",")]
+        hops = [h for h in hops if h]
+        if len(hops) >= trusted_hops:
+            return hops[-trusted_hops][:64]
     return request.client.host if request.client else "unknown"
 
 
@@ -54,7 +60,7 @@ def install(app: FastAPI, settings: Settings) -> None:
         if request.url.path.startswith("/api/") and request.method != "OPTIONS":
             deps: ApiDeps = request.app.state.deps
             cost = 3.0 if request.method != "GET" else 1.0
-            if not deps.limiter.allow(client_ip(request), cost):
+            if not deps.limiter.allow(client_ip(request, settings.trusted_proxy_hops), cost):
                 return _error(429, "RATE_LIMITED", "Too many requests. Wait a moment")
         return await call_next(request)
 
