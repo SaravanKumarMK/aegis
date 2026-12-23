@@ -196,6 +196,29 @@ async def test_budget_counts_before_each_call_and_refuses_when_spent() -> None:
     assert len(inner.calls) == 1  # the refused call never reached the model
 
 
+@respx.mock
+async def test_budget_counts_every_http_request_including_retries_and_fallback() -> None:
+    # Without per-request counting a run could make many real requests (retries,
+    # the fallback model) while being charged for one.
+    primary = respx.post(URL).mock(return_value=error(503))
+    fallback = respx.post(FB_URL).mock(return_value=reply({"ok": True}))
+    w = Waits()
+    counter = Counter(cap=100)
+    llm = BudgetedLLM(client(w, max_retries=2), counter, "run_1")
+    assert await llm.generate_json(system="s", prompt="p", schema=SCHEMA, purpose="x") == {
+        "ok": True
+    }
+    requests = primary.call_count + fallback.call_count
+    assert requests == 4
+    assert counter.n == requests
+
+    stopped = Counter(cap=2)
+    with pytest.raises(ModelBudgetExhausted):
+        await BudgetedLLM(client(Waits(), max_retries=5), stopped, "run_2").generate_json(
+            system="s", prompt="p", schema=SCHEMA, purpose="x"
+        )
+
+
 # --------------------------------------------------------------------------- #
 # factory and smoke                                                            #
 # --------------------------------------------------------------------------- #

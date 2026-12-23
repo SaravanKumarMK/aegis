@@ -77,8 +77,9 @@ async def diagnose(
     base = "\n\n".join(p for p in (
         prompts.DIAGNOSE_TASK,
         "Symptoms:\n" + detection.prompt_block(),
+        # Model output distilled from testbed text is still testbed-derived.
         "Investigation findings (written by the Investigate agent):\n"
-        + json.dumps(findings)[:6000],
+        + wrap_untrusted("investigate-findings", json.dumps(findings)[:6000]),
         learnings_block(learnings),
         "Evidence you may cite:\n" + _evidence_block(ledger),
     ) if p)

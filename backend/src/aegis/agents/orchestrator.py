@@ -147,7 +147,14 @@ async def _break(deps: Deps, n: Narrator, run_id: str) -> None:
         "breaker", "step", "Breaking the app",
         "Introducing one hidden fault into a random service. The agents are not told where.",
     )
-    result = await deps.testbed.break_app(run_id, allow_llm=True)
+    # The breaker may ask the model to invent the bug. Charge that to the run and
+    # the day first; once either cap is spent the breaker uses mutations only.
+    try:
+        await deps.store.count_model_call(run_id)
+        allow_llm = deps.llm is not None
+    except ModelUnavailable:
+        allow_llm = False
+    result = await deps.testbed.break_app(run_id, allow_llm=allow_llm)
     if not result.get("broken"):
         await _fail(
             deps, run_id, "break_failed",

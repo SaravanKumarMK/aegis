@@ -26,6 +26,7 @@ import random
 import re
 import time
 from collections.abc import Awaitable, Callable
+from contextvars import ContextVar
 from typing import Any
 
 import httpx
@@ -56,6 +57,14 @@ class _ModelFailed(ModelUnavailable):
 
 class _Unreadable(ValueError):
     """The reply arrived but holds no JSON object."""
+
+
+# Set by ``BudgetedLLM`` for the duration of one call. Every HTTP request,
+# including retries, schema step-downs and the fallback model, awaits it first,
+# so the run and daily caps count real requests, not logical calls.
+REQUEST_HOOK: ContextVar[Callable[[], Awaitable[None]] | None] = ContextVar(
+    "aegis_llm_request_hook", default=None
+)
 
 
 class GeminiLLM:
@@ -169,6 +178,9 @@ class GeminiLLM:
             mode = _SCHEMA_MODES[self._mode.get(model, 0)]
             body = self._body(system, prompt, schema, mode)
             hint = 0.0
+            hook = REQUEST_HOOK.get()
+            if hook is not None:
+                await hook()  # may raise ModelBudgetExhausted; never retried
             try:
                 resp = await client.post(url, headers={"x-goog-api-key": self._key}, json=body)
             except httpx.TimeoutException:

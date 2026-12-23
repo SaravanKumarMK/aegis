@@ -16,7 +16,7 @@ from pydantic import ValidationError
 from aegis.agents import prompts
 from aegis.agents.investigate import learnings_block
 from aegis.agents.loop import Narrator, first_sentences, run_tool_loop
-from aegis.agents.tools import Toolbox
+from aegis.agents.tools import Toolbox, wrap_untrusted
 from aegis.contracts.testbed import Edit
 from aegis.llm.base import LLM
 
@@ -58,9 +58,13 @@ async def propose_fix(
     )
     task = "\n\n".join(p for p in (
         prompts.FIX_TASK,
-        "Diagnosis (written by the Diagnose agent):\n" + json.dumps(diagnosis)[:4000],
+        "Diagnosis (written by the Diagnose agent):\n"
+        + wrap_untrusted("diagnosis", json.dumps(diagnosis)[:4000]),
         learnings_block(learnings),
-        *(f"An earlier fix in this attempt failed its test:\n{f}" for f in feedback[-2:]),
+        *(
+            "An earlier fix in this attempt failed its test:\n" + wrap_untrusted("test-feedback", f)
+            for f in feedback[-2:]
+        ),
     ) if p)
     final = await run_tool_loop(
         llm=llm, toolbox=toolbox, narrator=narrator, agent="fix", task=task,

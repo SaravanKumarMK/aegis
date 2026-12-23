@@ -11,6 +11,7 @@ from __future__ import annotations
 from typing import Any, Protocol
 
 from aegis.llm.base import LLM, WaitHook
+from aegis.llm.gemini import REQUEST_HOOK
 
 
 class CallCounter(Protocol):
@@ -36,7 +37,25 @@ class BudgetedLLM:
         purpose: str,
         on_wait: WaitHook | None = None,
     ) -> dict[str, Any]:
-        await self._counter.count_model_call(self._run_id)
-        return await self._inner.generate_json(
-            system=system, prompt=prompt, schema=schema, purpose=purpose, on_wait=on_wait
-        )
+        async def _count() -> None:
+            await self._counter.count_model_call(self._run_id)
+
+        # Count once up front so a client without the hook is still capped, and
+        # then once per extra HTTP request through the hook.
+        await _count()
+        first = True
+
+        async def _per_request() -> None:
+            nonlocal first
+            if first:
+                first = False
+                return
+            await _count()
+
+        token = REQUEST_HOOK.set(_per_request)
+        try:
+            return await self._inner.generate_json(
+                system=system, prompt=prompt, schema=schema, purpose=purpose, on_wait=on_wait
+            )
+        finally:
+            REQUEST_HOOK.reset(token)
