@@ -4,18 +4,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 from importlib import resources
 from typing import Any
 
 import asyncpg
 
-from aegis.core.errors import ConfigError, DatabaseResuming
+from aegis.core.errors import ConfigError, DatabaseResuming, TimeoutExceeded
 from aegis.core.logging import get_logger
 
 log = get_logger(__name__)
 
 # Arbitrary constant; serialises migrations when the API and runner boot together.
 _MIGRATION_LOCK = 0x4AE615
+ACQUIRE_TIMEOUT_S = 10.0
 
 
 def _json_default(value: Any) -> Any:
@@ -35,11 +38,67 @@ async def _init_connection(conn: Any) -> None:
         await conn.set_type_codec(typ, encoder=dumps, decoder=json.loads, schema="pg_catalog")
 
 
-async def create_pool(dsn: str, *, statement_timeout_ms: int = 15_000, max_size: int = 5) -> Any:
+class BoundedPool:
+    """asyncpg's pool with a deadline on every acquire.
+
+    asyncpg's own ``fetch``/``execute`` helpers acquire with no timeout, so an
+    exhausted pool would park a request forever; here every path goes through
+    ``acquire``, which gives up after ``acquire_timeout_s``.
+    """
+
+    def __init__(self, pool: Any, acquire_timeout_s: float = ACQUIRE_TIMEOUT_S) -> None:
+        self._pool = pool
+        self._timeout = acquire_timeout_s
+
+    @asynccontextmanager
+    async def acquire(self) -> AsyncIterator[Any]:
+        try:
+            conn = await self._pool.acquire(timeout=self._timeout)
+        except TimeoutError as exc:
+            raise TimeoutExceeded(
+                f"no database connection was free within {self._timeout:.0f}s",
+                code="DB_POOL_TIMEOUT",
+            ) from exc
+        try:
+            yield conn
+        finally:
+            await self._pool.release(conn)
+
+    async def fetch(self, sql: str, *args: Any) -> Any:
+        async with self.acquire() as conn:
+            return await conn.fetch(sql, *args)
+
+    async def fetchrow(self, sql: str, *args: Any) -> Any:
+        async with self.acquire() as conn:
+            return await conn.fetchrow(sql, *args)
+
+    async def fetchval(self, sql: str, *args: Any) -> Any:
+        async with self.acquire() as conn:
+            return await conn.fetchval(sql, *args)
+
+    async def execute(self, sql: str, *args: Any) -> Any:
+        async with self.acquire() as conn:
+            return await conn.execute(sql, *args)
+
+    async def executemany(self, sql: str, args: Any) -> Any:
+        async with self.acquire() as conn:
+            return await conn.executemany(sql, args)
+
+    async def close(self) -> None:
+        await self._pool.close()
+
+
+async def create_pool(
+    dsn: str,
+    *,
+    statement_timeout_ms: int = 15_000,
+    max_size: int = 5,
+    acquire_timeout_s: float = ACQUIRE_TIMEOUT_S,
+) -> BoundedPool:
     """A small pool. Neon's free tier caps connections, and Cloud Run runs at
     most two API instances, so five per process is plenty."""
     try:
-        return await asyncpg.create_pool(
+        raw = await asyncpg.create_pool(
             dsn,
             min_size=1,
             max_size=max_size,
@@ -50,6 +109,7 @@ async def create_pool(dsn: str, *, statement_timeout_ms: int = 15_000, max_size:
         )
     except (OSError, asyncpg.PostgresError) as exc:
         raise DatabaseResuming(f"database unreachable: {type(exc).__name__}") from exc
+    return BoundedPool(raw, acquire_timeout_s)
 
 
 def _migration_files() -> list[tuple[str, str]]:

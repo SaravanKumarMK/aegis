@@ -24,6 +24,23 @@ class AgentGaveUp(AegisError):
     code = "AGENT_GAVE_UP"
 
 
+class RunEnded(Exception):
+    """The run is already terminal (ended here, or cancelled or rejected
+    elsewhere). Deliberately not an ``AegisError``: nothing records it again."""
+
+
+# Mirrors ``aegis.domain.TERMINAL``; the agents may not import the domain layer.
+TERMINAL_STATUSES = frozenset({"fixed", "failed", "rejected", "cancelled"})
+
+
+async def ensure_live(store: RunStore, run_id: str) -> None:
+    """Raise ``RunEnded`` if someone else ended the run, so no further model
+    call or tool step is spent on it."""
+    run = await store.get_run(run_id)
+    if run.get("status") in TERMINAL_STATUSES:
+        raise RunEnded
+
+
 @dataclass(frozen=True)
 class Narrator:
     store: RunStore
@@ -96,6 +113,7 @@ async def run_tool_loop(
             )
             continue
 
+        await ensure_live(narrator.store, narrator.run_id)
         outcome = await toolbox.run(action, args)
         await narrator.say(
             agent, "tool", outcome.title,

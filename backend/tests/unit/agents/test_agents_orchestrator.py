@@ -20,13 +20,14 @@ from agent_fakes import (
 
 from aegis.agents import prompts
 from aegis.agents.orchestrator import (
+    MSG_BREAK_FAILED,
     MSG_BUDGET,
     MSG_MODEL_UNAVAILABLE,
     MSG_NO_MODEL,
     Deps,
     run_job,
 )
-from aegis.core.errors import SourceUnavailable, ValidationError
+from aegis.core.errors import ExternalServiceError, SourceUnavailable, ValidationError
 from aegis.llm.base import ModelUnavailable
 from aegis.llm.fake import ScriptedLLM
 
@@ -311,3 +312,70 @@ async def test_spent_budget_tells_the_breaker_not_to_use_the_model() -> None:
     tb, store = FakeTestbed(), FakeStore(cap=0)
     await investigate(tb, store, ScriptedLLM(happy_script()))
     assert ("break_app", False) in tb.calls
+
+
+# --------------------------------------------------------------------------- #
+# review fixes                                                                 #
+# --------------------------------------------------------------------------- #
+
+
+async def test_a_run_ended_elsewhere_stops_quietly_without_more_model_calls() -> None:
+    tb, store = FakeTestbed(), FakeStore()
+    llm = ScriptedLLM(happy_script())
+    real_logs = tb.logs
+
+    async def logs_then_reset(service: str, tail: int = 200) -> Any:
+        store.run["status"] = "cancelled"  # a reset landed during the tool step
+        return await real_logs(service, tail)
+
+    tb.logs = logs_then_reset  # type: ignore[method-assign]
+    await investigate(tb, store, llm)
+    assert store.run["status"] == "cancelled"  # not overwritten with "failed"
+    assert "failed" not in store.status_names()
+    assert len(llm.calls) == 1  # no model call after the run ended
+    assert "patch_test" not in tb.names()
+
+
+async def test_samples_failure_after_fixed_keeps_fixed_and_still_closes() -> None:
+    tb = FakeTestbed(probes=[probe(True)], applies=[apply_result(True)])
+    tb.errors["samples"] = SourceUnavailable("agent blip")
+    store = approved_store()
+    await run_job("apply", {"run_id": "run_1"}, deps(tb, store, ScriptedLLM({})))
+    assert store.run["status"] == "fixed" and store.status_names()[-1] == "fixed"
+    assert tb.names()[-1] == "close_run"
+
+
+async def test_any_exception_after_apply_starts_triggers_rollback() -> None:
+    tb = FakeTestbed()
+    tb.errors["patch_apply"] = RuntimeError("defect")
+    store = approved_store()
+    with pytest.raises(RuntimeError):
+        await run_job("apply", {"run_id": "run_1"}, deps(tb, store, ScriptedLLM({})))
+    assert "rollback" in tb.names()
+    assert store.run["status"] == "failed" and store.run["outcome"] == "error"
+
+
+@pytest.mark.parametrize("rollback_raises", [False, True])
+async def test_a_failed_rollback_after_an_apply_error_ends_rollback_failed(
+    rollback_raises: bool,
+) -> None:
+    tb = FakeTestbed(rollback_ok=False)
+    tb.errors["patch_apply"] = SourceUnavailable("agent down")
+    if rollback_raises:
+        tb.errors["rollback"] = SourceUnavailable("still down")
+    store = approved_store()
+    await run_job("apply", {"run_id": "run_1"}, deps(tb, store, ScriptedLLM({})))
+    assert store.run["outcome"] == "rollback_failed"
+    assert "live code may still be changed" in store.run["error"]
+    assert store.status_names().count("failed") == 1
+
+
+async def test_a_failed_break_job_ends_break_failed() -> None:
+    tb, store = FakeTestbed(), FakeStore()
+    tb.errors["break_app"] = ExternalServiceError(
+        "testbed job break failed: no verified break after 6 attempts",
+        code="TESTBED_JOB_FAILED", retryable=False)
+    await investigate(tb, store, ScriptedLLM({}))
+    assert store.run["outcome"] == "break_failed"
+    assert store.run["error"] == MSG_BREAK_FAILED
+    assert "probe" not in tb.names()

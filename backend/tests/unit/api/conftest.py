@@ -47,7 +47,7 @@ class Api:
 @pytest.fixture
 def api() -> Iterator[Api]:
     repo, testbed, reveal = FakeRepo(), FakeTestbed(), FakeReveal()
-    dispatcher, clock = FakeDispatcher(), FrozenClock()
+    dispatcher, clock = FakeDispatcher(repo), FrozenClock()
     deps = ApiDeps(settings=make_settings(), repo=repo, testbed=testbed,  # type: ignore[arg-type]
                    reveal=reveal, dispatcher=dispatcher, clock=clock,  # type: ignore[arg-type]
                    limiter=TokenBucketLimiter(capacity=10_000, refill_per_s=1000))

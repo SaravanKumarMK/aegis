@@ -97,6 +97,7 @@ class FakeTestbed:
 
     async def samples(self, since: float = 0.0) -> Samples:
         self.calls.append(("samples", since))
+        self._maybe_raise("samples")
         return Samples(samples=[
             Sample(at=1766499990.0, ok=True, latency_ms=20.0),
             Sample(at=1766499995.0, ok=False, latency_ms=30.0, failed=["Cast a vote" + self.m]),
@@ -134,6 +135,7 @@ class FakeTestbed:
 
     async def break_app(self, run_id: str, allow_llm: bool) -> dict[str, Any]:
         self.calls.append(("break_app", allow_llm))
+        self._maybe_raise("break_app")
         return {"broken": self.broken, "attempts": 1}
 
     async def patch_test(self, run_id: str, edits: list[Edit]) -> PatchTestResult:
@@ -149,6 +151,7 @@ class FakeTestbed:
 
     async def rollback(self, run_id: str) -> RollbackResult:
         self.calls.append(("rollback", run_id))
+        self._maybe_raise("rollback")
         return RollbackResult(rolled_back=self.rollback_ok, probe_after=probe(False))
 
     async def close_run(self, run_id: str) -> None:

@@ -11,14 +11,40 @@ they hold across any number of API instances.
 
 from __future__ import annotations
 
-from datetime import date, datetime
+from datetime import UTC, date, datetime, timedelta
 from typing import Any
 
-from aegis.core.errors import DomainError, NotFoundError
-from aegis.domain import TERMINAL, RunStatus, check_transition
+from aegis.core.errors import CapReached, DomainError, NotFoundError
+from aegis.domain import ACTIVE_WORK, TERMINAL, RunStatus, check_transition
 from aegis.llm.base import ModelBudgetExhausted
 
 Row = dict[str, Any]
+
+# A job older than this cannot still be running: it is the Cloud Run task
+# timeout, so the process that held it has been killed by now.
+JOB_MAX_AGE_S = 3600.0
+# A live run with no live job is an orphan once it has been still this long;
+# the grace covers the gap between creating a run and dispatching its job.
+ORPHAN_GRACE_S = 120.0
+MSG_RUN_STOPPED = "The run stopped unexpectedly"
+MSG_RESETTING = "The demo is being reset. Try again in a moment"
+_TERMINAL_VALUES = [s.value for s in TERMINAL]
+_LIVE_JOB = (
+    "status IN ('queued', 'running')"
+    " AND coalesce(started_at, created_at) > now() - make_interval(secs => {age})"
+)
+# Moves runs straight to ``failed``. Legal from every live status (see
+# ``domain.TRANSITIONS``), so the per-row ``check_transition`` is not needed;
+# the event row tells the timeline why.
+_FAIL_RUNS = (
+    "WITH f AS (UPDATE runs SET status = 'failed', outcome = 'error', error = $2,"
+    " updated_at = $3, ended_at = $3, event_seq = event_seq + 1,"
+    " status_history = status_history || $4::jsonb"
+    " WHERE id = ANY($1::text[]) AND status <> ALL($5::text[]) RETURNING id, event_seq)"
+    " INSERT INTO run_events (run_id, seq, agent, kind, title, message, detail)"
+    " SELECT id, event_seq, 'system', 'error', 'The run stopped', $2, $6::jsonb FROM f"
+    " RETURNING run_id"
+)
 
 _RUN_FIELDS = frozenset(
     {"diagnosis", "patch", "test_result", "verification", "outcome", "error", "attempt",
@@ -67,10 +93,12 @@ class Repo:
     async def expire_idle(self, cutoff: datetime) -> Row | None:
         """Clear the session if it was last seen before ``cutoff``; return the
         old holder (``session_id``, ``current_run_id``) or None."""
+        # The reset is owed from the same statement that ends the session, so a
+        # lost dispatch afterwards is re-sent by the next start or break.
         row = await self.pool.fetchrow(
             "WITH old AS (SELECT session_id, current_run_id FROM sessions WHERE id = 1"  # noqa: S608
             " AND token_hash IS NOT NULL AND last_seen_at < $1 FOR UPDATE)"
-            f" UPDATE sessions s SET {_CLEAR_SESSION} FROM old"
+            f" UPDATE sessions s SET {_CLEAR_SESSION}, reset_required = true FROM old"
             " WHERE s.id = 1 RETURNING old.session_id, old.current_run_id",
             cutoff,
         )
@@ -94,17 +122,19 @@ class Repo:
         )
         return dict(row) if row else None
 
-    async def end_session(self, session_id: str) -> Row | None:
+    async def end_session(self, session_id: str, *, require_reset: bool = False) -> Row | None:
         row = await self.pool.fetchrow(
             "WITH old AS (SELECT session_id, current_run_id FROM sessions WHERE id = 1"  # noqa: S608
             " AND session_id = $1 FOR UPDATE)"
-            f" UPDATE sessions s SET {_CLEAR_SESSION} FROM old"
-            " WHERE s.id = 1 RETURNING old.session_id, old.current_run_id",
-            session_id,
+            f" UPDATE sessions s SET {_CLEAR_SESSION}, reset_required = reset_required OR $2"
+            " FROM old WHERE s.id = 1 RETURNING old.session_id, old.current_run_id",
+            session_id, require_reset,
         )
         return dict(row) if row else None
 
     async def _locked_session(self, conn: Any, session_id: str) -> Row:
+        """Lock the session row and check it may start something new. Expiry,
+        reset requests and run creation all take this lock, so the checks hold."""
         sess = await conn.fetchrow("SELECT * FROM sessions WHERE id = 1 FOR UPDATE")
         if sess is None or sess["session_id"] != session_id:
             raise DomainError("your session has ended", code="SESSION_EXPIRED")
@@ -114,7 +144,21 @@ class Repo:
             )
             if status is not None and RunStatus(status) not in TERMINAL:
                 raise DomainError("a run is already in progress", code="RUN_ACTIVE")
+        if sess["reset_required"] or await conn.fetchval(
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = 'reset' AND "  # noqa: S608
+            + _LIVE_JOB.format(age="$1") + ")",
+            JOB_MAX_AGE_S,
+        ):
+            raise DomainError(MSG_RESETTING, code="RESETTING")
         return dict(sess)
+
+    async def require_reset(self) -> None:
+        """Owe a reset; set before every reset dispatch so a lost one is re-sent."""
+        await self.pool.execute("UPDATE sessions SET reset_required = true WHERE id = 1")
+
+    async def clear_reset_required(self) -> None:
+        """Only a reset that succeeded calls this."""
+        await self.pool.execute("UPDATE sessions SET reset_required = false WHERE id = 1")
 
     async def set_session_testbed(self, session_id: str, testbed_id: str | None) -> None:
         async with self.pool.acquire() as conn, conn.transaction():
@@ -131,12 +175,18 @@ class Repo:
         )
 
     async def create_run(
-        self, session_id: str, run_id: str, testbed_id: str, now: datetime
+        self, session_id: str, run_id: str, testbed_id: str, now: datetime,
+        *, demo_cap: int | None = None,
     ) -> Row:
         """Create a run in ``breaking`` for the session holder, refusing when
-        the session already has a non-terminal run."""
+        the session already has a non-terminal run or owes a reset. With
+        ``demo_cap`` the day's demo unit is taken in the same transaction, so a
+        refusal never spends one."""
         async with self.pool.acquire() as conn, conn.transaction():
             await self._locked_session(conn, session_id)
+            if demo_cap is not None and not await self._take(conn, "demos", demo_cap,
+                                                             now.date()):
+                raise CapReached("Today's demos are used up. Try again tomorrow")
             row = await conn.fetchrow(
                 f"INSERT INTO runs (id, session_id, testbed_id, status, status_history,"  # noqa: S608
                 f" created_at, updated_at) VALUES ($1, $2, $3, 'breaking', $4, $5, $5)"
@@ -350,6 +400,13 @@ class Repo:
         async with self.pool.acquire() as conn:
             return await self._take(conn, key, cap, day)
 
+    async def give_back_daily(self, key: str, day: date) -> None:
+        """Refund a unit whose work never started (the dispatch failed)."""
+        await self.pool.execute(
+            "UPDATE daily_usage SET count = count - 1 WHERE day = $1 AND key = $2 AND count > 0",
+            day, key,
+        )
+
     async def usage(self, day: date) -> dict[str, int]:
         rows = await self.pool.fetch("SELECT key, count FROM daily_usage WHERE day = $1", day)
         return {r["key"]: int(r["count"]) for r in rows}
@@ -394,25 +451,99 @@ class Repo:
         return dict(row) if row else None
 
     async def finish_job(self, job_id: str, status: str, error: str | None = None) -> None:
+        # Never over a finished row: a job already failed as stale keeps that outcome.
         await self.pool.execute(
-            "UPDATE jobs SET status = $2, error = $3, finished_at = now() WHERE id = $1",
+            "UPDATE jobs SET status = $2, error = $3, finished_at = now()"
+            " WHERE id = $1 AND status IN ('queued', 'running')",
             job_id, status, error[:2000] if error else None,
         )
 
-    async def has_pending_job(self, kind: str) -> bool:
+    async def has_pending_job(self, kind: str, max_age_s: float = JOB_MAX_AGE_S) -> bool:
+        """Queued or running, and young enough to still be alive."""
         return bool(await self.pool.fetchval(
-            "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = $1"
-            " AND status IN ('queued', 'running'))", kind,
+            "SELECT EXISTS (SELECT 1 FROM jobs WHERE kind = $1 AND "  # noqa: S608
+            + _LIVE_JOB.format(age="$2") + ")",
+            kind, float(max_age_s),
         ))
 
-    async def fail_stale_running(self) -> list[str]:
-        """Local runner boot only: a job left running belonged to a dead process.
-        It is failed, not re-run, because jobs mutate the testbed."""
-        rows = await self.pool.fetch(
-            "UPDATE jobs SET status = 'failed', error = 'runner restarted', finished_at = now()"
-            " WHERE status = 'running' RETURNING id"
+    # Stale work. Jobs are failed, never re-run, because they mutate the
+    # testbed; what a dead job left behind is unknown, so a reset is owed.
+    @staticmethod
+    async def _fail_runs_in(conn: Any, run_ids: list[str], now: datetime) -> list[str]:
+        ids = sorted({r for r in run_ids if r})
+        if not ids:
+            return []
+        rows = await conn.fetch(
+            _FAIL_RUNS, ids, MSG_RUN_STOPPED, now,
+            [{"status": RunStatus.FAILED.value, "at": now.isoformat()}],
+            _TERMINAL_VALUES, {"outcome": "error"},
         )
-        return [r["id"] for r in rows]
+        return [r["run_id"] for r in rows]
+
+    async def fail_runs(
+        self, run_ids: list[str], now: datetime, *, require_reset: bool = False
+    ) -> list[str]:
+        """Fail the live ones among ``run_ids`` with the plain "stopped
+        unexpectedly" outcome; return those that changed."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            failed = await self._fail_runs_in(conn, run_ids, now)
+            if require_reset:
+                await conn.execute("UPDATE sessions SET reset_required = true WHERE id = 1")
+            return failed
+
+    async def _fail_jobs(self, sql: str, now: datetime, *args: Any) -> list[Row]:
+        """Run a ``RETURNING id, run_id`` job update, then fail those runs."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            jobs = [dict(r) for r in await conn.fetch(sql, *args)]
+            if jobs:
+                await self._fail_runs_in(conn, [j["run_id"] for j in jobs], now)
+                await conn.execute("UPDATE sessions SET reset_required = true WHERE id = 1")
+            return jobs
+
+    async def fail_stale_running(self, now: datetime | None = None) -> list[str]:
+        """Local runner boot: every running job belonged to a dead process."""
+        jobs = await self._fail_jobs(
+            "UPDATE jobs SET status = 'failed', error = 'runner restarted', finished_at = now()"
+            " WHERE status = 'running' RETURNING id, payload->>'run_id' AS run_id",
+            now or datetime.now(UTC),
+        )
+        return [j["id"] for j in jobs]
+
+    async def fail_running_job(self, job_id: str, now: datetime) -> bool:
+        """Cloud Run retry: the earlier attempt that claimed this job died."""
+        jobs = await self._fail_jobs(
+            "UPDATE jobs SET status = 'failed', error = 'the runner died mid-job',"
+            " finished_at = now() WHERE id = $1 AND status = 'running'"
+            " RETURNING id, payload->>'run_id' AS run_id",
+            now, job_id,
+        )
+        return bool(jobs)
+
+    async def fail_stale_work(
+        self, now: datetime, *, max_age_s: float = JOB_MAX_AGE_S,
+        grace_s: float = ORPHAN_GRACE_S,
+    ) -> dict[str, list[str]]:
+        """API-side sweep: fail over-age jobs, then live runs no live job is
+        working on (the job ended, or was lost, without ending its run)."""
+        async with self.pool.acquire() as conn, conn.transaction():
+            jobs = await conn.fetch(
+                "UPDATE jobs SET status = 'failed', error = 'stale: no progress in time',"
+                " finished_at = now() WHERE status IN ('queued', 'running')"
+                " AND coalesce(started_at, created_at) < now() - make_interval(secs => $1)"
+                " RETURNING id, payload->>'run_id' AS run_id",
+                float(max_age_s),
+            )
+            orphans = await conn.fetch(
+                "SELECT r.id FROM runs r WHERE r.status = ANY($1::text[]) AND r.updated_at < $2"
+                " AND NOT EXISTS (SELECT 1 FROM jobs j WHERE j.payload->>'run_id' = r.id"
+                " AND j.status IN ('queued', 'running'))",
+                [s.value for s in ACTIVE_WORK], now - timedelta(seconds=grace_s),
+            )
+            run_ids = [j["run_id"] for j in jobs] + [r["id"] for r in orphans]
+            runs = await self._fail_runs_in(conn, run_ids, now)
+            if jobs or runs:
+                await conn.execute("UPDATE sessions SET reset_required = true WHERE id = 1")
+            return {"jobs": [j["id"] for j in jobs], "runs": runs}
 
     # ------------------------------------------------------------ analytics
     async def analytics_rows(self, limit: int = 1000) -> list[Row]:

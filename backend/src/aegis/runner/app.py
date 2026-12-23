@@ -40,11 +40,17 @@ class Worker:
             self.processed += 1
 
     async def loop(self) -> None:
-        stale = await self.ctx.repo.fail_stale_running()
-        if stale:
-            log.warning("failed jobs left running by a previous runner", jobs=stale)
+        cleaned = False
         while True:
             try:
+                if not cleaned:
+                    # Inside the guard: a database still waking at boot is
+                    # retried on the next sweep rather than killing the worker.
+                    stale = await self.ctx.repo.fail_stale_running()
+                    cleaned = True
+                    if stale:
+                        log.warning("failed jobs left running by a previous runner",
+                                    jobs=stale)
                 await self.run_pending()
             except Exception as exc:  # noqa: BLE001 - the worker must outlive a DB blip
                 log.error("sweep failed", error_type=type(exc).__name__)
@@ -68,6 +74,7 @@ def create_runner_app(ctx: RunnerContext | None = None, verifier: Verifier | Non
         worker = Worker(ctx)
         app.state.worker = worker
         task = asyncio.create_task(worker.loop())
+        app.state.worker_task = task
         try:
             yield
         finally:
@@ -80,8 +87,12 @@ def create_runner_app(ctx: RunnerContext | None = None, verifier: Verifier | Non
     app = FastAPI(title="Aegis runner", lifespan=lifespan, docs_url=None, redoc_url=None,
                   openapi_url=None)
 
-    @app.get("/health")
-    async def health() -> dict[str, bool]:
+    @app.get("/health", response_model=None)
+    async def health() -> Any:
+        # A runner whose worker died accepts POSTs but runs nothing: unhealthy.
+        task = getattr(app.state, "worker_task", None)
+        if task is None or task.done():
+            return JSONResponse(status_code=503, content={"ok": False})
         return {"ok": True}
 
     @app.post("/jobs/{job_id}", status_code=202, response_model=None)

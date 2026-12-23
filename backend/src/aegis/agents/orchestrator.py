@@ -24,12 +24,12 @@ from aegis.agents.detect import Detection, detect
 from aegis.agents.diagnose import diagnose
 from aegis.agents.fix import propose_fix
 from aegis.agents.investigate import investigate
-from aegis.agents.loop import AgentGaveUp, Narrator
+from aegis.agents.loop import TERMINAL_STATUSES, AgentGaveUp, Narrator, RunEnded, ensure_live
 from aegis.agents.ports import RunStore, TestbedAPI
 from aegis.agents.test import failure_feedback, passed, reproduce, run_patch_test
 from aegis.agents.tools import CODE_TOOLS, EvidenceLedger, Toolbox
-from aegis.contracts.testbed import Edit, PatchTestResult
-from aegis.core.errors import AegisError, ValidationError
+from aegis.contracts.testbed import Edit, PatchTestResult, RollbackResult
+from aegis.core.errors import AegisError, ExternalServiceError, ValidationError
 from aegis.core.logging import get_logger
 from aegis.llm.base import LLM, ModelBudgetExhausted, ModelUnavailable
 from aegis.llm.budget import BudgetedLLM
@@ -49,6 +49,14 @@ MSG_NO_MODEL = (
 MSG_BUDGET = (
     "The agents used up their model budget for this run, so they stopped rather than guess."
 )
+MSG_BREAK_FAILED = (
+    "The breaker could not produce a fault that it could verify, so there is nothing "
+    "to investigate."
+)
+MSG_ROLLBACK_FAILED = (
+    "Applying the fix failed part-way and the rollback did not complete, so the live code "
+    "may still be changed. Reset the demo to restore clean code."
+)
 
 
 @dataclass
@@ -60,8 +68,21 @@ class Deps:
     max_steps: int = 12
 
 
-class _RunEnded(Exception):
-    """Raised after the run was already moved to a terminal status."""
+# Raised once the run is terminal, by this module or by someone else.
+_RunEnded = RunEnded
+
+
+class _LiveCounter:
+    """Charges a model call only while the run is live, so a run cancelled or
+    rejected elsewhere stops before its next model call."""
+
+    def __init__(self, store: RunStore, run_id: str) -> None:
+        self._store = store
+        self._run_id = run_id
+
+    async def count_model_call(self, run_id: str) -> int:
+        await ensure_live(self._store, self._run_id)
+        return await self._store.count_model_call(run_id)
 
 
 def _now() -> datetime:
@@ -109,6 +130,10 @@ async def _guarded(deps: Deps, run_id: str, flow: Coroutine[Any, Any, None]) -> 
 
 
 async def _fail(deps: Deps, run_id: str, outcome: str, message: str, **fields: Any) -> None:
+    # Cancelled or rejected meanwhile: that outcome stands; do not overwrite it.
+    if (await deps.store.get_run(run_id)).get("status") in TERMINAL_STATUSES:
+        log.info("run already ended elsewhere; leaving its outcome", run_id=run_id)
+        return
     await deps.store.add_event(
         run_id, agent="system", kind="error", title="The run stopped", message=message,
         detail={"outcome": outcome},
@@ -125,11 +150,17 @@ async def _close(deps: Deps, run_id: str) -> None:
         log.warning("close_run failed", run_id=run_id, code=exc.code)
 
 
-async def _best_effort_rollback(deps: Deps, run_id: str) -> None:
+async def _rollback(deps: Deps, run_id: str) -> RollbackResult:
+    """Roll back; a rollback that raised did not complete, so it reads as not done."""
     try:
-        await deps.testbed.rollback(run_id)
-    except AegisError as exc:
-        log.error("rollback after failed apply also failed", run_id=run_id, code=exc.code)
+        return await deps.testbed.rollback(run_id)
+    except Exception as exc:  # noqa: BLE001 - reported as rolled_back=False
+        log.error("rollback failed", run_id=run_id, error_type=type(exc).__name__)
+        return RollbackResult(rolled_back=False)
+
+
+async def _best_effort_rollback(deps: Deps, run_id: str) -> bool:
+    return (await _rollback(deps, run_id)).rolled_back
 
 
 async def _stage(n: Narrator, agent: str, label: str) -> None:
@@ -150,17 +181,21 @@ async def _break(deps: Deps, n: Narrator, run_id: str) -> None:
     # The breaker may ask the model to invent the bug. Charge that to the run and
     # the day first; once either cap is spent the breaker uses mutations only.
     try:
-        await deps.store.count_model_call(run_id)
+        await _LiveCounter(deps.store, run_id).count_model_call(run_id)
         allow_llm = True
     except ModelUnavailable:
         allow_llm = False
-    result = await deps.testbed.break_app(run_id, allow_llm=allow_llm)
+    try:
+        result = await deps.testbed.break_app(run_id, allow_llm=allow_llm)
+    except ExternalServiceError as exc:
+        # The break job ran and failed (``BreakFailed`` on the agent): no
+        # verified fault, which is the honest ``break_failed``, not an outage.
+        if exc.code != "TESTBED_JOB_FAILED":
+            raise
+        log.warning("break job failed", run_id=run_id, error=exc.message)
+        result = {"broken": False}
     if not result.get("broken"):
-        await _fail(
-            deps, run_id, "break_failed",
-            "The breaker could not produce a fault that it could verify, so there is nothing "
-            "to investigate.",
-        )
+        await _fail(deps, run_id, "break_failed", MSG_BREAK_FAILED)
         raise _RunEnded
     await deps.store.set_status(run_id, "broken", broken_at=_now())
     await n.say(
@@ -198,7 +233,7 @@ async def _investigate_flow(
     )
     if deps.llm is None:
         raise ModelUnavailable("no model configured", code="NO_MODEL")
-    llm = BudgetedLLM(deps.llm, deps.store, run_id)
+    llm = BudgetedLLM(deps.llm, _LiveCounter(deps.store, run_id), run_id)
 
     await _stage(n, "investigate", "Investigate")
     findings = await investigate(
@@ -341,6 +376,7 @@ async def _apply_flow(deps: Deps, run_id: str) -> None:
         "Changing the live code and rebuilding the affected service.",
         {"files": patch.get("files", [])},
     )
+    verification: dict[str, Any] = {}
     try:
         applied = await deps.testbed.patch_apply(run_id, edits)
         probe_after = None
@@ -348,21 +384,29 @@ async def _apply_flow(deps: Deps, run_id: str) -> None:
             await deps.store.set_status(run_id, "verifying")
             await _stage(n, "verify", "Verify")
             probe_after = await deps.testbed.probe()
-    except AegisError:
-        # The live code may be half-changed; put it back before reporting.
-        await _best_effort_rollback(deps, run_id)
-        raise
-
-    why: str
-    if probe_after is not None:
-        if probe_after.ok:
+        if probe_after is not None and probe_after.ok:
             verification = {"ok": True, "probe_after": probe_after.model_dump(mode="json"),
                             "rolled_back": False}
             await deps.store.set_status(
                 run_id, "fixed", fixed_at=_now(), verification=verification, outcome="fixed"
             )
-            samples = await deps.testbed.samples(since=probe_after.at - 60)
-            await deps.store.add_samples(run_id, samples)
+    except Exception:
+        # Anything between the first live change and a recorded outcome may
+        # leave the live code half-changed: put it back before reporting.
+        if not await _best_effort_rollback(deps, run_id):
+            await _fail(deps, run_id, "rollback_failed", MSG_ROLLBACK_FAILED)
+        raise  # ``_guarded`` records it, or leaves the rollback_failed above standing
+
+    why: str
+    if probe_after is not None:
+        if probe_after.ok:
+            # Fixed is recorded; nothing below may change that outcome.
+            try:
+                samples = await deps.testbed.samples(since=probe_after.at - 60)
+                await deps.store.add_samples(run_id, samples)
+            except Exception as exc:  # noqa: BLE001 - the chart is optional, the fix is not
+                log.warning("samples after fix unavailable", run_id=run_id,
+                            error_type=type(exc).__name__)
             await n.say(
                 "verify", "result", "Fixed",
                 "A fresh check of the live app passes every user journey step.",
@@ -381,7 +425,7 @@ async def _apply_flow(deps: Deps, run_id: str) -> None:
 
     await n.say("verify", "result", "The fix did not hold",
                 f"Rolling back, because {why}.", {"reason": why})
-    rb = await deps.testbed.rollback(run_id)
+    rb = await _rollback(deps, run_id)
     shown = probe_after or rb.probe_after  # what the fix did, else the state after rollback
     verification = {
         "ok": False,
@@ -395,8 +439,8 @@ async def _apply_flow(deps: Deps, run_id: str) -> None:
     if not rb.rolled_back:
         await _fail(
             deps, run_id, "rollback_failed",
-            f"The fix did not hold ({why}) and the rollback did not complete, so the agents "
-            "stopped. Reset the demo to restore clean code.",
+            f"The fix did not hold ({why}) and the rollback did not complete, so the live "
+            "code may still be changed. Reset the demo to restore clean code.",
             verification=verification, learnings=learnings,
         )
         return

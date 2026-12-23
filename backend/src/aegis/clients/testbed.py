@@ -144,6 +144,14 @@ def _error_for(resp: httpx.Response, path: str) -> AegisError:
                                 retryable=status >= 500)
 
 
+def transient(exc: AegisError) -> bool:
+    """Unreachable, timed out or a 5xx: worth asking again; anything else is an answer."""
+    if isinstance(exc, SourceUnavailable | TimeoutExceeded):
+        return True
+    return (isinstance(exc, ExternalServiceError) and exc.code == ExternalServiceError.code
+            and int(exc.context.get("status", 0)) >= 500)
+
+
 class TestbedClient:
     """The agents' view of the testbed, plus a few API-only calls (start, stop, health)."""
 
@@ -176,21 +184,30 @@ class TestbedClient:
         return await self.wait_job(ref.job_id, self._deadlines[kind])
 
     async def wait_job(self, job_id: str, deadline_s: float) -> dict[str, Any]:
+        """Poll until the agent job ends. A blip while polling (tunnel drop,
+        agent restart, 5xx) is not the job failing, so it is polled through
+        until the job's own deadline."""
         end = time.monotonic() + deadline_s
         delay = self._poll
         while True:
-            job = await self._get(AgentJob, f"/v1/jobs/{job_id}")
-            if job.status is JobStatus.DONE:
+            try:
+                job: AgentJob | None = await self._get(AgentJob, f"/v1/jobs/{job_id}")
+            except AegisError as exc:
+                if not transient(exc):
+                    raise
+                job = None
+            if job is not None and job.status is JobStatus.DONE:
                 return job.result or {}
-            if job.status is JobStatus.FAILED:
+            if job is not None and job.status is JobStatus.FAILED:
                 raise ExternalServiceError(
                     f"testbed job {job.kind} failed: {job.error or 'no detail'}",
                     code="TESTBED_JOB_FAILED", retryable=False,
                     context={"job_id": job_id, "kind": job.kind},
                 )
             if time.monotonic() >= end:
+                kind = job.kind if job is not None else "status"
                 raise TimeoutExceeded(
-                    f"testbed job {job.kind} did not finish in {deadline_s:.0f}s",
+                    f"testbed job {kind} did not finish in {deadline_s:.0f}s",
                     context={"job_id": job_id},
                 )
             await asyncio.sleep(delay)

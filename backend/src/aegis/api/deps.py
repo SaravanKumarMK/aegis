@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import time
 from dataclasses import dataclass, field
@@ -16,11 +17,19 @@ from aegis.clients.testbed import TestbedClient
 from aegis.contracts.testbed import ProbeResult, TestbedInfo
 from aegis.core.clock import SYSTEM_CLOCK, Clock
 from aegis.core.config import Settings
-from aegis.core.errors import AegisError, AuthenticationError, DomainError, NotFoundError
+from aegis.core.errors import (
+    AegisError,
+    AuthenticationError,
+    CapReached,
+    DomainError,
+    NotFoundError,
+)
 from aegis.core.logging import get_logger
 from aegis.domain import RunStatus
-from aegis.persistence.repo import Repo
+from aegis.persistence.repo import MSG_RESETTING, Repo
 from aegis.ports import JobDispatcher
+
+__all__ = ["CapReached"]  # re-exported: the routers raise it from here
 
 log = get_logger(__name__)
 
@@ -30,6 +39,9 @@ OFFLINE_MESSAGE = (
 )
 TESTBED_CACHE_S = 60.0
 PROBE_CACHE_S = 5.0
+# The staleness sweep is a write; status is polled, so one sweep per window
+# per API instance is plenty.
+STALE_SWEEP_EVERY_S = 30.0
 
 
 class SessionBusy(AegisError):
@@ -39,11 +51,6 @@ class SessionBusy(AegisError):
     def __init__(self, seconds_left: int) -> None:
         super().__init__("Someone is running a demo")
         self.seconds_left = seconds_left
-
-
-class CapReached(AegisError):
-    code = "CAP_REACHED"
-    http_status = 429
 
 
 @dataclass
@@ -56,7 +63,9 @@ class ApiDeps:
     clock: Clock = SYSTEM_CLOCK
     limiter: TokenBucketLimiter = field(default_factory=TokenBucketLimiter)
     _testbeds: tuple[float, list[TestbedInfo]] | None = None
-    _probe: tuple[float, ProbeResult] | None = None
+    _probe: tuple[float, ProbeResult | AegisError] | None = None
+    _probe_lock: asyncio.Lock = field(default_factory=asyncio.Lock, repr=False)
+    _stale_swept_at: datetime | None = None
 
     def now(self) -> datetime:
         return self.clock.now()
@@ -75,11 +84,20 @@ class ApiDeps:
         return self._testbeds[1]
 
     async def fresh_probe(self) -> ProbeResult:
-        """A live probe, at most one per ``PROBE_CACHE_S`` across all visitors."""
-        now = time.monotonic()
-        if self._probe is None or now - self._probe[0] > PROBE_CACHE_S:
-            self._probe = (now, await self.testbed.probe())
-        return self._probe[1]
+        """A live probe, at most one per ``PROBE_CACHE_S`` across all visitors.
+        Single-flight, and a failure is cached too, so a down agent is not
+        hammered by every waiting request."""
+        async with self._probe_lock:
+            now = time.monotonic()
+            if self._probe is None or now - self._probe[0] > PROBE_CACHE_S:
+                try:
+                    self._probe = (now, await self.testbed.probe())
+                except AegisError as exc:
+                    self._probe = (now, exc)
+            result = self._probe[1]
+        if isinstance(result, AegisError):
+            raise result
+        return result
 
 
 def get_deps(request: Request) -> ApiDeps:
@@ -108,12 +126,38 @@ async def cancel_run(deps: ApiDeps, run_id: str | None, why: str) -> None:
         return  # already terminal, or gone: nothing to cancel
 
 
+async def dispatch_reset(deps: ApiDeps, payload: dict[str, Any]) -> None:
+    """Send a reset that is already owed (``reset_required`` is set). A lost
+    dispatch is not an error for the caller: start and break re-send it."""
+    try:
+        await deps.dispatcher.dispatch("reset", payload)
+    except Exception as exc:  # noqa: BLE001 - the owed flag keeps the reset alive
+        log.error("reset dispatch failed; start and break will re-send it",
+                  error_type=type(exc).__name__)
+
+
+async def request_reset(deps: ApiDeps, payload: dict[str, Any]) -> None:
+    await deps.repo.require_reset()
+    await dispatch_reset(deps, payload)
+
+
+async def refuse_while_resetting(deps: ApiDeps, sess: dict[str, Any]) -> None:
+    """Start and break wait for a pending reset; an owed reset with none
+    pending (its dispatch or job was lost) is re-sent first."""
+    pending = await deps.repo.has_pending_job("reset")
+    if sess.get("reset_required") and not pending:
+        await dispatch_reset(deps, {"session_id": sess["session_id"], "end_session": False,
+                                    "keep_run": True})
+        pending = True
+    if pending:
+        raise DomainError(MSG_RESETTING, code="RESETTING")
+
+
 async def end_and_reset(deps: ApiDeps, old: dict[str, Any], why: str) -> None:
-    """After a session ends: stop its run and put the testbed back to clean source."""
+    """After a session ended (which owed the reset in the same statement):
+    stop its run and put the testbed back to clean source."""
     await cancel_run(deps, old.get("current_run_id"), why)
-    await deps.dispatcher.dispatch(
-        "reset", {"session_id": old.get("session_id"), "end_session": True}
-    )
+    await dispatch_reset(deps, {"session_id": old.get("session_id"), "end_session": True})
 
 
 async def sweep_expired(deps: ApiDeps) -> None:
@@ -122,6 +166,24 @@ async def sweep_expired(deps: ApiDeps) -> None:
     if old:
         log.info("session expired", session_id=old.get("session_id"))
         await end_and_reset(deps, old, "The session ended after 15 minutes without activity")
+
+
+async def sweep_stale(deps: ApiDeps) -> None:
+    """Lazy staleness: a job whose process died never ends its run, so the
+    status poll ends it, at most once per ``STALE_SWEEP_EVERY_S``."""
+    now = deps.now()
+    last = deps._stale_swept_at
+    if last is not None and (now - last).total_seconds() < STALE_SWEEP_EVERY_S:
+        return
+    deps._stale_swept_at = now
+    try:
+        found = await deps.repo.fail_stale_work(now)
+    except Exception as exc:  # noqa: BLE001 - housekeeping must not break the status poll
+        log.warning("staleness sweep failed; the next poll retries",
+                    error_type=type(exc).__name__)
+        return
+    if found["jobs"] or found["runs"]:
+        log.warning("failed stale work", jobs=found["jobs"], runs=found["runs"])
 
 
 async def require_session(deps: ApiDeps, request: Request) -> dict[str, Any]:

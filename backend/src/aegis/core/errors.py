@@ -148,6 +148,13 @@ class RateLimited(AegisError):
 
     code = "RATE_LIMITED"
     http_status = 429
+
+
+class CapReached(AegisError):
+    """A daily cap (demos) is spent. Raised inside the transaction that would spend it."""
+
+    code = "CAP_REACHED"
+    http_status = 429
     retryable = True
 
 

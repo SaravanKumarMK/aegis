@@ -14,10 +14,11 @@ from typing import Any
 
 import pytest
 
-from aegis.core.errors import ConfigError, DomainError
+from aegis.core.errors import CapReached, ConfigError, DomainError, TimeoutExceeded
 from aegis.llm.base import ModelBudgetExhausted
 from aegis.persistence import PgRunStore, Repo, create_pool, migrate
 from aegis.persistence.db import _migration_files
+from aegis.persistence.repo import MSG_RUN_STOPPED
 
 pytestmark = pytest.mark.integration
 
@@ -176,3 +177,126 @@ async def test_events_samples_reveals_and_analytics(repo: Repo) -> None:
     assert len(row["stage_marks"]) == 6 and row["stage_marks"][0]["stage"] == "detect"
     datetime.fromisoformat(row["stage_marks"][0]["at"])
     assert (await repo.list_runs(q="run_1"))[0]["id"] == "run_1"
+
+
+# --------------------------------------------------------------------------- #
+# review fixes                                                                 #
+# --------------------------------------------------------------------------- #
+
+
+async def _age(pool: Any, job_id: str, seconds: int) -> None:
+    await pool.execute(
+        "UPDATE jobs SET created_at = now() - make_interval(secs => $2),"
+        " started_at = CASE WHEN started_at IS NULL THEN NULL"
+        " ELSE now() - make_interval(secs => $2) END WHERE id = $1",
+        job_id, float(seconds),
+    )
+
+
+async def _assert_stopped(repo: Repo, run_id: str) -> None:
+    run = await repo.get_run(run_id)
+    assert run is not None
+    assert (run["status"], run["outcome"], run["error"]) == (
+        "failed", "error", MSG_RUN_STOPPED)
+    assert run["ended_at"] is not None and run["status_history"][-1]["status"] == "failed"
+    events = await repo.list_events(run_id)
+    assert events[-1]["title"] == "The run stopped" and events[-1]["seq"] == len(events)
+
+
+async def test_stale_work_fails_over_age_jobs_and_orphan_runs(pool: Any, repo: Repo) -> None:
+    await _run(repo)
+    await repo.transition("run_1", "investigating", T0)
+    await repo.insert_job("job_old", "investigate", {"run_id": "run_1"})
+    await repo.claim_job("job_old")
+    assert await repo.has_pending_job("investigate")
+    await _age(pool, "job_old", 4000)
+    assert not await repo.has_pending_job("investigate")  # over-age is not pending
+    found = await repo.fail_stale_work(T0 + timedelta(seconds=10))
+    assert found == {"jobs": ["job_old"], "runs": ["run_1"]}
+    await _assert_stopped(repo, "run_1")
+    assert (await repo.get_session())["reset_required"] is True
+
+    # An orphan: a live run whose job ended without ending it.
+    await repo.clear_reset_required()
+    await repo.create_run("ses_1", "run_2", "voting", T0)
+    await repo.insert_job("job_2", "investigate", {"run_id": "run_2"})
+    assert await repo.fail_stale_work(T0 + timedelta(seconds=200)) == {"jobs": [], "runs": []}
+    await repo.claim_job("job_2")
+    await repo.finish_job("job_2", "done")
+    assert await repo.fail_stale_work(T0 + timedelta(seconds=60)) == {"jobs": [], "runs": []}
+    found = await repo.fail_stale_work(T0 + timedelta(seconds=200))
+    assert found == {"jobs": [], "runs": ["run_2"]}
+    await _assert_stopped(repo, "run_2")
+    # A stale job that later finishes keeps its failed outcome.
+    await repo.finish_job("job_old", "done")
+    assert (await pool.fetchval("SELECT status FROM jobs WHERE id = 'job_old'")) == "failed"
+
+
+async def test_dead_runner_jobs_fail_their_runs(repo: Repo) -> None:
+    await _run(repo)
+    await repo.insert_job("job_1", "apply", {"run_id": "run_1"})
+    await repo.claim_job("job_1")
+    assert await repo.fail_running_job("job_1", T0) is True
+    assert await repo.fail_running_job("job_1", T0) is False
+    await _assert_stopped(repo, "run_1")
+    assert (await repo.get_session())["reset_required"] is True
+
+    await repo.clear_reset_required()
+    await repo.clear_current_run("ses_1")
+    await repo.create_run("ses_1", "run_2", "voting", T0)
+    await repo.insert_job("job_2", "investigate", {"run_id": "run_2"})
+    await repo.claim_job("job_2")
+    assert await repo.fail_stale_running(T0) == ["job_2"]
+    await _assert_stopped(repo, "run_2")
+    assert (await repo.fail_runs(["run_2"], T0)) == []  # already terminal: untouched
+
+
+async def test_an_owed_or_pending_reset_refuses_start_and_break_atomically(repo: Repo) -> None:
+    day = T0.date()
+    assert await repo.acquire_session("hash1", "ses_1", T0)
+    await repo.require_reset()
+    for attempt in (repo.create_run("ses_1", "run_1", "voting", T0, demo_cap=5),
+                    repo.set_session_testbed("ses_1", "voting")):
+        with pytest.raises(DomainError) as info:
+            await attempt
+        assert info.value.code == "RESETTING"
+    await repo.clear_reset_required()
+    await repo.insert_job("job_r", "reset", {})
+    with pytest.raises(DomainError) as info:
+        await repo.create_run("ses_1", "run_1", "voting", T0, demo_cap=5)
+    assert info.value.code == "RESETTING"
+    await repo.claim_job("job_r")
+    await repo.finish_job("job_r", "done")
+    assert "demos" not in await repo.usage(day)  # no refusal spent a unit
+
+    with pytest.raises(CapReached):
+        await repo.create_run("ses_1", "run_1", "voting", T0, demo_cap=0)
+    await repo.create_run("ses_1", "run_1", "voting", T0, demo_cap=5)
+    with pytest.raises(DomainError) as info:
+        await repo.create_run("ses_1", "run_2", "voting", T0, demo_cap=5)
+    assert info.value.code == "RUN_ACTIVE"
+    assert (await repo.usage(day))["demos"] == 1
+    await repo.give_back_daily("demos", day)
+    assert (await repo.usage(day))["demos"] == 0
+
+
+async def test_ending_a_session_owes_its_reset_in_the_same_statement(repo: Repo) -> None:
+    await _run(repo)
+    assert await repo.expire_idle(T0 + timedelta(seconds=901) - IDLE)
+    assert (await repo.get_session())["reset_required"] is True
+    await repo.clear_reset_required()
+    assert await repo.acquire_session("hash2", "ses_2", T0)
+    assert await repo.end_session("ses_2", require_reset=True)
+    assert (await repo.get_session())["reset_required"] is True
+
+
+async def test_pool_acquire_is_bounded(pool: Any) -> None:
+    small = await create_pool(DSN, max_size=1, acquire_timeout_s=0.2)
+    try:
+        async with small.acquire():
+            with pytest.raises(TimeoutExceeded) as info:
+                await small.fetchval("SELECT 1")
+        assert info.value.code == "DB_POOL_TIMEOUT"
+        assert await small.fetchval("SELECT 1") == 1
+    finally:
+        await small.close()

@@ -17,6 +17,7 @@ from aegis.api.deps import (
     get_deps,
     seconds_left,
     sweep_expired,
+    sweep_stale,
     token_hash,
 )
 from aegis.contracts.testbed import AgentState, TestbedInfo
@@ -55,6 +56,7 @@ def _catalog(items: list[TestbedInfo]) -> list[dict[str, Any]]:
 @router.get("/status")
 async def status(request: Request, deps: ApiDeps = Depends(get_deps)) -> dict[str, Any]:
     await sweep_expired(deps)
+    await sweep_stale(deps)
     online = await deps.testbed.health()
     state: AgentState | None = None
     catalog: list[dict[str, Any]] = []
@@ -124,7 +126,7 @@ async def close_session(request: Request, deps: ApiDeps = Depends(get_deps)) -> 
         raise AuthenticationError("Start a session first", code="NO_SESSION")
     sess = await deps.repo.get_session()
     if sess.get("token_hash") == token_hash(token):
-        old = await deps.repo.end_session(sess["session_id"])
+        old = await deps.repo.end_session(sess["session_id"], require_reset=True)
         if old:
             await end_and_reset(deps, old, "The visitor ended the session")
     return Response(status_code=204)

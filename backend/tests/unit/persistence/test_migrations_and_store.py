@@ -7,9 +7,9 @@ import pytest
 
 from aegis.contracts.testbed import Sample, Samples
 from aegis.core.clock import FrozenClock
-from aegis.core.errors import ConfigError, NotFoundError
+from aegis.core.errors import ConfigError, NotFoundError, TimeoutExceeded
 from aegis.persistence import PgRunStore
-from aegis.persistence.db import _migration_files, checksum, dumps, migrate
+from aegis.persistence.db import BoundedPool, _migration_files, checksum, dumps, migrate
 
 
 def test_migrations_ship_with_the_package_in_order() -> None:
@@ -110,3 +110,41 @@ async def test_runstore_passes_budgets_and_clock() -> None:
                                        "day": clock.now().date()})
     await store.add_samples("run_x", Samples(samples=[Sample(at=1.0, ok=False, latency_ms=3)]))
     assert repo.calls[2][1][0]["ok"] is False
+
+
+class _RawPool:
+    """Stands in for asyncpg's pool: records each acquire's timeout."""
+
+    def __init__(self, free: bool) -> None:
+        self.free = free
+        self.timeouts: list[float | None] = []
+        self.released = 0
+
+    async def acquire(self, timeout: float | None = None) -> Any:  # noqa: ASYNC109 - asyncpg API
+        self.timeouts.append(timeout)
+        if not self.free:
+            raise TimeoutError
+        conn = _Conn({})
+
+        async def fetchval(sql: str, *args: Any) -> int:
+            return 1
+
+        conn.fetchval = fetchval  # type: ignore[attr-defined]
+        return conn
+
+    async def release(self, conn: Any) -> None:
+        self.released += 1
+
+
+async def test_every_pool_acquire_has_a_deadline() -> None:
+    raw = _RawPool(free=True)
+    pool = BoundedPool(raw, acquire_timeout_s=2.5)
+    assert await pool.fetchval("SELECT 1") == 1
+    async with pool.acquire():
+        pass
+    assert raw.timeouts == [2.5, 2.5] and raw.released == 2
+
+    busy = BoundedPool(_RawPool(free=False), acquire_timeout_s=0.1)
+    with pytest.raises(TimeoutExceeded) as info:
+        await busy.execute("SELECT 1")
+    assert info.value.code == "DB_POOL_TIMEOUT"

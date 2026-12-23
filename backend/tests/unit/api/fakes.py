@@ -5,7 +5,7 @@ the SQL versions of those guards are covered by tests/integration."""
 from __future__ import annotations
 
 import itertools
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 from aegis.contracts.testbed import (
@@ -19,9 +19,10 @@ from aegis.contracts.testbed import (
     ServiceInfo,
     TestbedInfo,
 )
-from aegis.core.errors import DomainError, NotFoundError, SourceUnavailable
-from aegis.domain import TERMINAL, RunStatus, check_transition
+from aegis.core.errors import CapReached, DomainError, NotFoundError, SourceUnavailable
+from aegis.domain import ACTIVE_WORK, TERMINAL, RunStatus, check_transition
 from aegis.llm.base import ModelBudgetExhausted
+from aegis.persistence.repo import JOB_MAX_AGE_S, MSG_RESETTING, MSG_RUN_STOPPED, ORPHAN_GRACE_S
 
 _MARKERS = {"broken": "broken_at", "investigating": "detected_at", "applying": "approved_at",
             "fixed": "fixed_at"}
@@ -31,7 +32,8 @@ class FakeRepo:
     def __init__(self) -> None:
         self.session: dict[str, Any] = {"id": 1, "session_id": None, "token_hash": None,
                                         "testbed_id": None, "current_run_id": None,
-                                        "started_at": None, "last_seen_at": None}
+                                        "started_at": None, "last_seen_at": None,
+                                        "reset_required": False}
         self.runs: dict[str, dict[str, Any]] = {}
         self.events: list[dict[str, Any]] = []
         self.samples: dict[str, list[dict[str, Any]]] = {}
@@ -55,6 +57,7 @@ class FakeRepo:
     async def expire_idle(self, cutoff: datetime) -> dict[str, Any] | None:
         s = self.session
         if s["token_hash"] and s["last_seen_at"] < cutoff:
+            s["reset_required"] = True
             return self._clear()
         return None
 
@@ -73,8 +76,18 @@ class FakeRepo:
             return dict(s)
         return None
 
-    async def end_session(self, session_id: str) -> dict[str, Any] | None:
-        return self._clear() if self.session["session_id"] == session_id else None
+    async def end_session(self, session_id: str, *, require_reset: bool = False
+                          ) -> dict[str, Any] | None:
+        if self.session["session_id"] != session_id:
+            return None
+        self.session["reset_required"] = self.session["reset_required"] or require_reset
+        return self._clear()
+
+    async def require_reset(self) -> None:
+        self.session["reset_required"] = True
+
+    async def clear_reset_required(self) -> None:
+        self.session["reset_required"] = False
 
     def _check_session(self, session_id: str) -> None:
         if self.session["session_id"] != session_id:
@@ -82,6 +95,8 @@ class FakeRepo:
         cur = self.session["current_run_id"]
         if cur and RunStatus(self.runs[cur]["status"]) not in TERMINAL:
             raise DomainError("a run is already in progress", code="RUN_ACTIVE")
+        if self.session["reset_required"] or self._pending("reset"):
+            raise DomainError(MSG_RESETTING, code="RESETTING")
 
     async def set_session_testbed(self, session_id: str, testbed_id: str | None) -> None:
         self._check_session(session_id)
@@ -91,9 +106,11 @@ class FakeRepo:
         if self.session["session_id"] == session_id:
             self.session["current_run_id"] = None
 
-    async def create_run(self, session_id: str, run_id: str, testbed_id: str, now: datetime
-                         ) -> dict[str, Any]:
+    async def create_run(self, session_id: str, run_id: str, testbed_id: str, now: datetime,
+                         *, demo_cap: int | None = None) -> dict[str, Any]:
         self._check_session(session_id)
+        if demo_cap is not None and not await self.take_daily("demos", demo_cap, now.date()):
+            raise CapReached("Today's demos are used up. Try again tomorrow")
         row = {"id": run_id, "session_id": session_id, "testbed_id": testbed_id,
                "status": "breaking", "attempt": 1, "outcome": None, "headline": None,
                "error": None, "diagnosis": None, "patch": None, "test_result": None,
@@ -198,6 +215,10 @@ class FakeRepo:
         self.usage_rows[(day, key)] = n + 1
         return True
 
+    async def give_back_daily(self, key: str, day: date) -> None:
+        if self.usage_rows.get((day, key), 0) > 0:
+            self.usage_rows[(day, key)] -= 1
+
     async def usage(self, day: date) -> dict[str, int]:
         return {k: v for (d, k), v in self.usage_rows.items() if d == day}
 
@@ -211,8 +232,9 @@ class FakeRepo:
 
     # jobs
     async def insert_job(self, job_id: str, kind: str, payload: dict[str, Any]) -> None:
+        # ``age_s`` stands in for the SQL ``coalesce(started_at, created_at)`` age.
         self.jobs[job_id] = {"id": job_id, "kind": kind, "payload": payload,
-                             "status": "queued", "attempts": 0, "error": None}
+                             "status": "queued", "attempts": 0, "error": None, "age_s": 0.0}
 
     async def claim_job(self, job_id: str) -> dict[str, Any] | None:
         job = self.jobs.get(job_id)
@@ -228,17 +250,75 @@ class FakeRepo:
         return None
 
     async def finish_job(self, job_id: str, status: str, error: str | None = None) -> None:
-        self.jobs[job_id].update(status=status, error=error)
+        if self.jobs[job_id]["status"] in ("queued", "running"):
+            self.jobs[job_id].update(status=status, error=error)
 
-    async def has_pending_job(self, kind: str) -> bool:
+    def _pending(self, kind: str, max_age_s: float = JOB_MAX_AGE_S) -> bool:
         return any(j["kind"] == kind and j["status"] in ("queued", "running")
-                   for j in self.jobs.values())
+                   and j["age_s"] < max_age_s for j in self.jobs.values())
 
-    async def fail_stale_running(self) -> list[str]:
+    async def has_pending_job(self, kind: str, max_age_s: float = JOB_MAX_AGE_S) -> bool:
+        return self._pending(kind, max_age_s)
+
+    def _fail_runs(self, run_ids: list[str], now: datetime) -> list[str]:
+        failed = []
+        for run_id in sorted({r for r in run_ids if r}):
+            row = self.runs.get(run_id)
+            if row is None or RunStatus(row["status"]) in TERMINAL:
+                continue
+            row["status_history"] = [*row["status_history"],
+                                     {"status": "failed", "at": now.isoformat()}]
+            row.update(status="failed", outcome="error", error=MSG_RUN_STOPPED,
+                       updated_at=now, ended_at=now)
+            row["event_seq"] += 1
+            self.events.append({"id": next(self._ids), "run_id": run_id,
+                                "seq": row["event_seq"], "at": now, "agent": "system",
+                                "kind": "error", "title": "The run stopped",
+                                "message": MSG_RUN_STOPPED, "detail": {"outcome": "error"}})
+            failed.append(run_id)
+        return failed
+
+    def _fail_jobs(self, jobs: list[dict[str, Any]], error: str, now: datetime) -> None:
+        for j in jobs:
+            j.update(status="failed", error=error)
+        if jobs:
+            self._fail_runs([j["payload"].get("run_id") for j in jobs], now)
+            self.session["reset_required"] = True
+
+    async def fail_runs(self, run_ids: list[str], now: datetime, *,
+                        require_reset: bool = False) -> list[str]:
+        failed = self._fail_runs(run_ids, now)
+        if require_reset:
+            self.session["reset_required"] = True
+        return failed
+
+    async def fail_stale_running(self, now: datetime | None = None) -> list[str]:
         stale = [j for j in self.jobs.values() if j["status"] == "running"]
-        for j in stale:
-            j.update(status="failed", error="runner restarted")
+        self._fail_jobs(stale, "runner restarted", now or datetime.now().astimezone())
         return [j["id"] for j in stale]
+
+    async def fail_running_job(self, job_id: str, now: datetime) -> bool:
+        job = self.jobs.get(job_id)
+        if job is None or job["status"] != "running":
+            return False
+        self._fail_jobs([job], "the runner died mid-job", now)
+        return True
+
+    async def fail_stale_work(self, now: datetime, *, max_age_s: float = JOB_MAX_AGE_S,
+                              grace_s: float = ORPHAN_GRACE_S) -> dict[str, list[str]]:
+        jobs = [j for j in self.jobs.values() if j["status"] in ("queued", "running")
+                and j["age_s"] >= max_age_s]
+        for j in jobs:
+            j.update(status="failed", error="stale: no progress in time")
+        live = {j["payload"].get("run_id") for j in self.jobs.values()
+                if j["status"] in ("queued", "running")}
+        orphans = [r["id"] for r in self.runs.values()
+                   if RunStatus(r["status"]) in ACTIVE_WORK and r["id"] not in live
+                   and r["updated_at"] < now - timedelta(seconds=grace_s)]
+        runs = self._fail_runs([j["payload"].get("run_id") for j in jobs] + orphans, now)
+        if jobs or runs:
+            self.session["reset_required"] = True
+        return {"jobs": [j["id"] for j in jobs], "runs": runs}
 
     async def analytics_rows(self, limit: int = 1000) -> list[dict[str, Any]]:
         out = []

@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 from collections.abc import Iterator
 from datetime import UTC, datetime
 from typing import Any
@@ -10,11 +11,12 @@ from api.conftest import make_settings
 from api.fakes import FakeRepo
 from fastapi.testclient import TestClient
 
+from aegis.core.errors import DomainError, SourceUnavailable, ValidationError
 from aegis.core.signing import Keyring, Verifier, sign
 from aegis.persistence import PgRunStore
 from aegis.runner import execute
 from aegis.runner import job as job_main
-from aegis.runner.app import create_runner_app
+from aegis.runner.app import Worker, create_runner_app
 from aegis.runner.execute import RunnerContext, run_claimed
 
 KR = Keyring.parse("k1:" + "s" * 40)
@@ -160,3 +162,168 @@ async def test_boot_fails_jobs_left_running() -> None:
 async def test_job_entry_point_needs_a_job_id(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.delenv("AEGIS_JOB_ID", raising=False)
     assert await job_main.main() == 2
+
+
+# --------------------------------------------------------------------------- #
+# review fixes                                                                 #
+# --------------------------------------------------------------------------- #
+
+
+async def _live_run(repo: FakeRepo, job_kind: str = "investigate",
+                    payload: dict[str, Any] | None = None) -> None:
+    await repo.acquire_session("h", "ses_1", NOW)
+    await repo.create_run("ses_1", "run_1", "voting", NOW)
+    repo.runs["run_1"]["status"] = "investigating"
+    await repo.insert_job("job_1", job_kind, payload or {"run_id": "run_1"})
+
+
+def _assert_stopped(repo: FakeRepo) -> None:
+    run = repo.runs["run_1"]
+    assert (run["status"], run["outcome"], run["error"]) == (
+        "failed", "error", "The run stopped unexpectedly")
+    assert repo.events[-1]["title"] == "The run stopped"
+
+
+async def test_boot_cleanup_fails_the_runs_of_dead_jobs_and_owes_a_reset() -> None:
+    repo = FakeRepo()
+    await _live_run(repo)
+    await repo.claim_job("job_1")
+    assert await repo.fail_stale_running() == ["job_1"]
+    _assert_stopped(repo)
+    assert repo.session["reset_required"] is True
+
+
+async def test_worker_survives_a_database_error_at_boot() -> None:
+    repo = FakeRepo()
+    tries = 0
+    real = repo.fail_stale_running
+
+    async def flaky(now: Any = None) -> list[str]:
+        nonlocal tries
+        tries += 1
+        if tries == 1:
+            raise OSError("database waking")
+        return await real(now)
+
+    repo.fail_stale_running = flaky  # type: ignore[method-assign]
+    worker = Worker(context(repo), sweep_s=0.01)
+    task = asyncio.create_task(worker.loop())
+    await repo.insert_job("job_1", "reset", {})
+    for _ in range(100):
+        if repo.jobs["job_1"]["status"] == "done":
+            break
+        await asyncio.sleep(0.01)
+    assert not task.done() and tries == 2
+    assert repo.jobs["job_1"]["status"] == "done"
+    task.cancel()
+    with contextlib.suppress(asyncio.CancelledError):
+        await task
+
+
+def test_health_reports_a_dead_worker(orchestrator: list[Any]) -> None:
+    with runner(FakeRepo()) as c:
+        assert c.get("/health").status_code == 200
+        task = c.app.state.worker_task  # type: ignore[attr-defined]
+        assert c.portal is not None
+        c.portal.call(task.cancel)
+        for _ in range(50):
+            if task.done():
+                break
+            asyncio.run(asyncio.sleep(0.01))
+        resp = c.get("/health")
+    assert resp.status_code == 503 and resp.json() == {"ok": False}
+
+
+async def test_a_cloud_run_retry_fails_the_orphaned_job_and_its_run(
+    monkeypatch: pytest.MonkeyPatch, orchestrator: list[Any],
+) -> None:
+    repo = FakeRepo()
+    await _live_run(repo)
+    await repo.claim_job("job_1")  # claimed by the attempt that died
+    ctx = context(repo)
+
+    async def settings() -> Any:
+        return make_settings()
+
+    async def build(_: Any) -> RunnerContext:
+        return ctx
+
+    monkeypatch.setattr(job_main, "load_settings", settings)
+    monkeypatch.setattr(job_main, "build_context", build)
+    monkeypatch.setenv("AEGIS_JOB_ID", "job_1")
+    monkeypatch.setenv("CLOUD_RUN_TASK_ATTEMPT", "1")
+    assert await job_main.main() == 1
+    assert repo.jobs["job_1"]["status"] == "failed"
+    _assert_stopped(repo)
+    assert repo.session["reset_required"] is True
+    assert orchestrator == []  # never re-run: jobs mutate the testbed
+    assert await job_main.main() == 0  # a further retry finds nothing to do
+
+
+async def test_the_run_is_failed_even_when_the_job_row_cannot_be_written(
+    orchestrator: list[Any],
+) -> None:
+    repo = FakeRepo()
+    await _live_run(repo, payload={"run_id": "run_1", "explode": True})
+    job = await repo.claim_job("job_1")
+
+    async def broken_finish(*_: Any, **__: Any) -> None:
+        raise OSError("database blip")
+
+    repo.finish_job = broken_finish  # type: ignore[method-assign]
+    assert await run_claimed(job, context(repo)) is False  # type: ignore[arg-type]
+    _assert_stopped(repo)
+
+
+async def test_a_cancelled_job_fails_its_run_before_passing_the_cancellation_on(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    async def cancelled(*_: Any) -> None:
+        raise asyncio.CancelledError
+
+    monkeypatch.setattr(execute, "run_job", cancelled)
+    repo = FakeRepo()
+    await _live_run(repo, job_kind="apply")
+    job = await repo.claim_job("job_1")
+    with pytest.raises(asyncio.CancelledError):
+        await run_claimed(job, context(repo))  # type: ignore[arg-type]
+    assert repo.jobs["job_1"]["status"] == "failed"
+    _assert_stopped(repo)
+    assert repo.session["reset_required"] is True
+
+
+class BusyTestbed(StubTestbed):
+    def __init__(self, failures: list[Exception]) -> None:
+        super().__init__()
+        self.failures = failures
+
+    async def reset(self) -> dict[str, Any]:
+        if self.failures:
+            raise self.failures.pop(0)
+        return await super().reset()
+
+
+async def test_reset_retries_while_busy_or_unreachable_then_clears_the_owed_flag(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(execute, "RESET_PAUSE_S", 0.0)
+    repo = FakeRepo()
+    await repo.require_reset()
+    await repo.insert_job("job_1", "reset", {})
+    ctx = context(repo)
+    ctx.testbed = BusyTestbed([DomainError("busy", code="TESTBED_CONFLICT"),  # type: ignore[assignment]
+                               SourceUnavailable("agent restarting")])
+    assert await run_claimed(await repo.claim_job("job_1"), ctx) is True  # type: ignore[arg-type]
+    assert ctx.testbed.resets == 1  # type: ignore[attr-defined]
+    assert repo.session["reset_required"] is False
+
+
+async def test_a_reset_that_fails_stays_owed() -> None:
+    repo = FakeRepo()
+    await repo.require_reset()
+    await repo.insert_job("job_1", "reset", {})
+    ctx = context(repo)
+    ctx.testbed = BusyTestbed([ValidationError("refused")])  # type: ignore[assignment]
+    assert await run_claimed(await repo.claim_job("job_1"), ctx) is False  # type: ignore[arg-type]
+    assert repo.session["reset_required"] is True
+    assert repo.jobs["job_1"]["status"] == "failed"

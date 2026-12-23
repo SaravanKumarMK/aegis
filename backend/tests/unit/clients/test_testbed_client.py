@@ -134,3 +134,34 @@ async def test_reveal_client_closes_then_reads() -> None:
     respx.get(f"{BASE}/v1/runs/run_1/reveal").mock(side_effect=reveal)
     rec = await RevealClient(BASE, KR).reveal("run_1")
     assert rec.fault_type == "off_by_one" and order == ["close", "reveal"]
+
+
+@respx.mock
+async def test_polling_rides_out_transient_errors_until_the_job_ends(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("aegis.core.resilience.random.uniform", lambda a, b: 0.0)  # no backoff
+    respx.post(f"{BASE}/v1/patch/apply").mock(
+        return_value=httpx.Response(202, json={"job_id": "j"}))
+    calls = 0
+
+    def status(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        if calls <= 3:  # one read's worth of retries: the tunnel dropped
+            raise httpx.ConnectError("blip")
+        if calls <= 6:  # the agent restarting
+            return httpx.Response(503)
+        return httpx.Response(200, json={"job_id": "j", "kind": "patch_apply", "status": "done",
+                                         "result": {"applied": True, "diff": "d",
+                                                    "build_ok": True, "ok": True}})
+
+    respx.get(f"{BASE}/v1/jobs/j").mock(side_effect=status)
+    result = await client().patch_apply("run_1", [Edit(path="a.py", search="x", replace="y")])
+    assert result.ok and calls == 7
+
+    # Still bounded: a status that never answers ends at the job's deadline.
+    respx.get(f"{BASE}/v1/jobs/j").mock(side_effect=httpx.ConnectError("gone"))
+    with pytest.raises(TimeoutExceeded):
+        await client(deadlines={"patch_apply": 0.05}).patch_apply(
+            "run_1", [Edit(path="a.py", search="x", replace="y")])
