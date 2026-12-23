@@ -46,7 +46,8 @@ def test_gcp_api_needs_the_queue_settings(monkeypatch: pytest.MonkeyPatch) -> No
     with pytest.raises(ConfigError) as info:
         Settings().require("api")
     assert info.value.context["missing"] == ["AEGIS_GCP_PROJECT", "AEGIS_TASKS_QUEUE",
-                                             "AEGIS_RUNNER_JOB", "AEGIS_TASKS_SERVICE_ACCOUNT"]
+                                             "AEGIS_RUNNER_JOB", "AEGIS_TASKS_SERVICE_ACCOUNT",
+                                             "AEGIS_TRUSTED_PROXY_HOPS (>= 1 behind Cloud Run)"]
     Settings().require("runner")  # the job itself needs none of them
 
 

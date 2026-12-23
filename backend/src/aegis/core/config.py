@@ -92,6 +92,10 @@ class Settings(BaseSettings):
                 ):
                     if not value.strip():
                         missing.append(name)
+                # Behind Vercel and Cloud Run every request arrives from a proxy;
+                # with 0 hops all visitors would share one rate-limit bucket.
+                if self.trusted_proxy_hops < 1:
+                    missing.append("AEGIS_TRUSTED_PROXY_HOPS (>= 1 behind Cloud Run)")
         if missing:
             raise ConfigError(
                 "missing required settings: " + ", ".join(missing), context={"missing": missing}

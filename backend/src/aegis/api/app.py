@@ -60,7 +60,7 @@ def install(app: FastAPI, settings: Settings) -> None:
         if request.url.path.startswith("/api/") and request.method != "OPTIONS":
             deps: ApiDeps = request.app.state.deps
             cost = 3.0 if request.method != "GET" else 1.0
-            if not deps.limiter.allow(client_ip(request, settings.trusted_proxy_hops), cost):
+            if not deps.limiter.allow(client_ip(request, deps.settings.trusted_proxy_hops), cost):
                 return _error(429, "RATE_LIMITED", "Too many requests. Wait a moment")
         return await call_next(request)
 
