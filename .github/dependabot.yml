@@ -55,13 +55,14 @@ updates:
         update-types: [version-update:semver-major]
 
   # ------------------------------------------------------------- docker ---
-  # Base images for the two application images plus the local stack. A CVE in
-  # python:3.12-slim is the most likely way a vulnerability reaches production.
+  # Base images for the API, runner, testbed agent, frontend and proxy. The
+  # vendored testbeds are deliberately not tracked: they stay at their pinned
+  # upstream commits.
   - package-ecosystem: docker
     directories:
       - /backend
       - /frontend
-      - /workload
+      - /infra/local/proxy
     schedule:
       interval: weekly
       day: monday
@@ -70,7 +71,7 @@ updates:
       prefix: "chore(deps)"
 
   - package-ecosystem: docker-compose
-    directory: /infra/docker
+    directory: /
     schedule:
       interval: weekly
       day: monday
@@ -80,8 +81,7 @@ updates:
 
   # ----------------------------------------------------- github actions ---
   # Actions are pinned by tag today. Dependabot keeps them current and is the
-  # mechanism that makes SHA pinning maintainable when it is adopted
-  # (docs/cicd.md, "Action pinning").
+  # mechanism that makes SHA pinning maintainable when it is adopted.
   - package-ecosystem: github-actions
     directory: /
     schedule:
