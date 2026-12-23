@@ -11,26 +11,13 @@ from typing import Final
 
 from ulid import ULID
 
-INCIDENT: Final = "inc"
+RUN: Final = "run"
+SESSION: Final = "ses"
+JOB: Final = "job"
 EVIDENCE: Final = "ev"
-HYPOTHESIS: Final = "hyp"
-ACTION: Final = "act"
-APPROVAL: Final = "apr"
-AGENT_RUN: Final = "run"
-TOOL_CALL: Final = "tc"
-VERIFICATION: Final = "ver"
-LEASE: Final = "lse"
-MEMORY: Final = "mem"
-SANDBOX: Final = "sbx"
-EVAL_RUN: Final = "evr"
-AUDIT: Final = "aud"
+AGENT_JOB: Final = "ajb"
 
-_PREFIXES: Final = frozenset(
-    {
-        INCIDENT, EVIDENCE, HYPOTHESIS, ACTION, APPROVAL, AGENT_RUN,
-        TOOL_CALL, VERIFICATION, LEASE, MEMORY, SANDBOX, EVAL_RUN, AUDIT,
-    }
-)
+_PREFIXES: Final = frozenset({RUN, SESSION, JOB, EVIDENCE, AGENT_JOB})
 
 
 def new_id(prefix: str) -> str:
