@@ -1,0 +1,103 @@
+# Aegis compose file for the voting app. Started only by the testbed agent as
+# project `aegis-tb-voting`. No host bind mounts (the agent runs in a container
+# and Docker Desktop cannot resolve its paths) and no published ports: visitors
+# reach the app through the proxy on network `aegis-edge`.
+name: aegis-tb-voting
+
+x-limits: &app
+  restart: unless-stopped
+  cpus: 0.5
+  logging:
+    driver: json-file
+    options: { max-size: "2m", max-file: "2" }
+
+services:
+  vote:
+    <<: *app
+    image: aegis-tb-voting/vote:live
+    build:
+      context: ../vote
+      target: final
+    # Serve on 8080 under /app (gunicorn honours SCRIPT_NAME) so the proxy can
+    # pass /app/ through unchanged, exactly as it does for Online Boutique.
+    command: ["gunicorn", "app:app", "-b", "0.0.0.0:8080", "--log-file", "-",
+              "--access-logfile", "-", "--workers", "2", "--keep-alive", "0"]
+    environment:
+      SCRIPT_NAME: /app
+    depends_on:
+      redis: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://localhost:8080/app/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    mem_limit: 128m
+    networks:
+      back-tier: {}
+      edge: { aliases: [tb-app] }
+
+  result:
+    <<: *app
+    image: aegis-tb-voting/result:live
+    build:
+      context: ../result
+    environment:
+      PORT: "8080"
+    depends_on:
+      db: { condition: service_healthy }
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS -o /dev/null http://localhost:8080/ || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+    mem_limit: 128m
+    networks:
+      back-tier: {}
+      edge: { aliases: [tb-results] }
+
+  worker:
+    <<: *app
+    image: aegis-tb-voting/worker:live
+    build:
+      context: ../worker
+    depends_on:
+      redis: { condition: service_healthy }
+      db: { condition: service_healthy }
+    mem_limit: 192m
+    networks:
+      back-tier: {}
+
+  redis:
+    <<: *app
+    image: redis:alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    mem_limit: 64m
+    networks:
+      back-tier: {}
+
+  db:
+    <<: *app
+    image: postgres:15-alpine
+    environment:
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: postgres
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -h 127.0.0.1 || exit 1"]
+      interval: 3s
+      timeout: 3s
+      retries: 20
+    mem_limit: 256m
+    networks:
+      back-tier: {}
+
+networks:
+  back-tier: {}
+  edge:
+    external: true
+    name: aegis-edge

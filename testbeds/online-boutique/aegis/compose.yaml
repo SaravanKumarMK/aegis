@@ -1,0 +1,142 @@
+# Aegis compose file for Online Boutique v0.10.8 (upstream ships Kubernetes
+# manifests only). Started by the testbed agent as project `aegis-tb-boutique`.
+#
+# Services run the upstream prebuilt release images for a fast start. When a
+# service is broken or patched, the agent writes a compose override (outside
+# the source tree) that builds it from /work/live/boutique/src/<service>.
+# The `us-central1-docker.pkg.dev/google-samples/...` path has no v0.10.8 tag;
+# the release images are published under `online-boutique-ci`.
+#
+# No host bind mounts, no published ports, a memory limit on every container.
+# The distroless images have no shell, so only Redis gets a healthcheck; the
+# agent's user-journey probe is the real readiness signal.
+name: aegis-tb-boutique
+
+x-app: &app
+  restart: unless-stopped
+  cpus: 0.5
+  logging:
+    driver: json-file
+    options: { max-size: "2m", max-file: "2" }
+  networks:
+    back-tier: {}
+
+services:
+  frontend:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/frontend:v0.10.8
+    environment:
+      PORT: "8080"
+      BASE_URL: /app
+      PRODUCT_CATALOG_SERVICE_ADDR: productcatalogservice:3550
+      CURRENCY_SERVICE_ADDR: currencyservice:7000
+      CART_SERVICE_ADDR: cartservice:7070
+      RECOMMENDATION_SERVICE_ADDR: recommendationservice:8080
+      SHIPPING_SERVICE_ADDR: shippingservice:50051
+      CHECKOUT_SERVICE_ADDR: checkoutservice:5050
+      AD_SERVICE_ADDR: adservice:9555
+      SHOPPING_ASSISTANT_SERVICE_ADDR: shoppingassistantservice:80
+      ENABLE_PROFILER: "0"
+      ENV_PLATFORM: local
+    mem_limit: 128m
+    networks:
+      back-tier: {}
+      edge: { aliases: [tb-app] }
+
+  productcatalogservice:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/productcatalogservice:v0.10.8
+    environment:
+      PORT: "3550"
+      DISABLE_PROFILER: "1"
+    mem_limit: 64m
+
+  currencyservice:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/currencyservice:v0.10.8
+    environment:
+      PORT: "7000"
+      DISABLE_PROFILER: "1"
+    mem_limit: 128m
+
+  cartservice:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/cartservice:v0.10.8
+    environment:
+      REDIS_ADDR: redis-cart:6379
+    depends_on:
+      redis-cart: { condition: service_healthy }
+    mem_limit: 160m
+
+  shippingservice:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/shippingservice:v0.10.8
+    environment:
+      PORT: "50051"
+      DISABLE_PROFILER: "1"
+      DISABLE_TRACING: "1"
+    mem_limit: 64m
+
+  paymentservice:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/paymentservice:v0.10.8
+    environment:
+      PORT: "50051"
+      DISABLE_PROFILER: "1"
+    mem_limit: 128m
+
+  emailservice:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/emailservice:v0.10.8
+    environment:
+      PORT: "8080"
+      DISABLE_PROFILER: "1"
+      ENABLE_TRACING: "0"
+    mem_limit: 128m
+
+  recommendationservice:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/recommendationservice:v0.10.8
+    environment:
+      PORT: "8080"
+      PRODUCT_CATALOG_SERVICE_ADDR: productcatalogservice:3550
+      DISABLE_PROFILER: "1"
+      ENABLE_TRACING: "0"
+    mem_limit: 128m
+
+  adservice:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/adservice:v0.10.8
+    environment:
+      PORT: "9555"
+      JAVA_TOOL_OPTIONS: "-Xmx160m -XX:+UseSerialGC"
+    mem_limit: 300m
+
+  checkoutservice:
+    <<: *app
+    image: us-central1-docker.pkg.dev/online-boutique-ci/microservices-demo/checkoutservice:v0.10.8
+    environment:
+      PORT: "5050"
+      PRODUCT_CATALOG_SERVICE_ADDR: productcatalogservice:3550
+      SHIPPING_SERVICE_ADDR: shippingservice:50051
+      PAYMENT_SERVICE_ADDR: paymentservice:50051
+      EMAIL_SERVICE_ADDR: emailservice:8080
+      CURRENCY_SERVICE_ADDR: currencyservice:7000
+      CART_SERVICE_ADDR: cartservice:7070
+    mem_limit: 64m
+
+  redis-cart:
+    <<: *app
+    image: redis:alpine
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 3s
+      timeout: 3s
+      retries: 10
+    mem_limit: 64m
+
+networks:
+  back-tier: {}
+  edge:
+    external: true
+    name: aegis-edge

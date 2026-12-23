@@ -1,0 +1,39 @@
+# syntax=docker/dockerfile:1
+# Testbed agent: the only container with the Docker socket.
+# Build context is the repo root:
+#   docker build -f backend/Dockerfile.testbed-agent -t aegis-testbed-agent .
+#
+# Runs as root on purpose. It must talk to /var/run/docker.sock, which on
+# Docker Desktop is root-owned inside the VM with no stable group id to map a
+# user onto; anyone who can use that socket is root on the host anyway, so a
+# non-root user here would add no isolation. The isolation that matters is
+# the agent's fixed, signed action list, not the uid.
+
+FROM docker:29-cli AS dockercli
+
+FROM python:3.12-slim
+ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_NO_CACHE_DIR=1
+# Static docker CLI plus the buildx and compose plugins (BuildKit is required:
+# the vendored Dockerfiles use BUILDPLATFORM and multi-stage targets).
+COPY --from=dockercli /usr/local/bin/docker /usr/local/bin/docker
+COPY --from=dockercli /usr/local/libexec/docker/cli-plugins /usr/local/libexec/docker/cli-plugins
+
+WORKDIR /app
+COPY backend/pyproject.toml ./
+COPY backend/src ./src
+RUN pip install ".[testbed]"
+
+# Pristine testbed sources. No .git (see Dockerfile.testbed-agent.dockerignore);
+# the find is a second guard because agents must never see history.
+COPY testbeds /opt/aegis/testbeds
+RUN find /opt/aegis/testbeds -name .git -prune -exec rm -rf {} + \
+    && test -z "$(find /opt/aegis/testbeds -name .git)"
+
+ENV AEGIS_TESTBED_SOURCES=/opt/aegis/testbeds \
+    AEGIS_WORK_ROOT=/work \
+    AEGIS_VAULT_ROOT=/vault
+VOLUME ["/work", "/vault"]
+EXPOSE 8002
+HEALTHCHECK --interval=10s --timeout=3s --retries=3 \
+  CMD python -c "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8002/health', timeout=2)"
+CMD ["python", "-m", "aegis.testbed"]

@@ -103,7 +103,10 @@ services:
     restart: unless-stopped
 
   proxy:
-    build: infra/local/proxy
+    build:
+      # Repo root, narrowed by infra/local/proxy/Dockerfile.dockerignore.
+      context: .
+      dockerfile: infra/local/proxy/Dockerfile
     ports:
       - "${AEGIS_PROXY_PORT:-8090}:8090"
     networks:

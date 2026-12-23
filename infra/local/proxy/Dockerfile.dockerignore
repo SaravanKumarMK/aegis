@@ -1,0 +1,3 @@
+*
+!infra/local/proxy/nginx.conf
+!infra/local/proxy/off.html

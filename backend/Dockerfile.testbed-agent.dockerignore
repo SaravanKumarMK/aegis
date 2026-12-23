@@ -1,0 +1,16 @@
+# Used by BuildKit instead of the root .dockerignore when building
+# backend/Dockerfile.testbed-agent. Allow-list: only what the image needs.
+*
+!backend/pyproject.toml
+!backend/src/**
+!testbeds/**
+**/.git
+**/__pycache__
+**/*.pyc
+**/node_modules
+**/bin
+**/obj
+**/*.orig
+**/*.rej
+**/*.bak
+**/*~
