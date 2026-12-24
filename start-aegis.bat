@@ -60,7 +60,8 @@ if %tries% geq 90 (
   echo [aegis] The API did not become healthy. Run: docker compose logs api
   exit /b 1
 )
-timeout /t 2 /nobreak >nul
+rem ping waits without a console; timeout /t fails when stdin is redirected.
+ping -n 3 127.0.0.1 >nul
 goto wait_api
 :api_up
 
