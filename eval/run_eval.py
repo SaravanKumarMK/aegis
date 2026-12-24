@@ -51,7 +51,15 @@ class Client:
         return r.json()
 
     def post(self, path: str, body: dict[str, Any] | None = None) -> Any:
-        r = self.http.post(path, json=body or {}, headers=self._headers())
+        # A reset or another visitor's run is a wait, not a failure: retry
+        # for up to 15 minutes, which also covers a session expiry reset.
+        deadline = time.time() + 900
+        while True:
+            r = self.http.post(path, json=body or {}, headers=self._headers())
+            code = r.json().get("error", {}).get("code") if r.status_code == 409 else None
+            if code not in ("RESETTING", "BUSY", "WRONG_PHASE") or time.time() > deadline:
+                break
+            time.sleep(10)
         if r.status_code >= 400:
             raise RuntimeError(f"{path} -> {r.status_code} {r.text[:300]}")
         return r.json() if r.content else None

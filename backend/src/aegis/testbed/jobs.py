@@ -57,8 +57,10 @@ class JobTable:
                 message = "internal error"
             else:
                 message = f"{type(exc).__name__}: {exc}"
-            # Type only: a message can carry a file path, and a breaker path is the answer.
-            log.error("job failed", job_id=job_id, kind=job.kind, error=type(exc).__name__)
+            # A break job logs the type only: its message can carry a file path, and a
+            # breaker path is the answer. Other jobs log the message for diagnosis.
+            log.error("job failed", job_id=job_id, kind=job.kind, error=type(exc).__name__,
+                      detail=None if redact else message[:300])
             self._jobs[job_id] = job.model_copy(update={"status": JobStatus.FAILED,
                                                         "error": message[:2000]})
         finally:

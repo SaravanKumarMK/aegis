@@ -79,6 +79,35 @@ async def test_probe_body_cap_counts_decoded_bytes_and_keeps_cookies() -> None:
     assert resp.text == "hello page" and browser.cookies == {"s": "1"}
 
 
+class _RawTransport(httpx.AsyncBaseTransport):
+    """Hands back an unread stream, as a network transport does."""
+
+    def __init__(self, body: bytes, headers: dict[str, str]) -> None:
+        self.body, self.headers = body, headers
+        self.seen: list[httpx.Request] = []
+
+    async def handle_async_request(self, request: httpx.Request) -> httpx.Response:
+        self.seen.append(request)
+        return httpx.Response(200, headers=self.headers, stream=httpx.ByteStream(self.body))
+
+
+async def test_probe_refuses_a_decompression_bomb() -> None:
+    # 50 MB of zeros gzips to about 50 KB: the cap must apply while inflating,
+    # not after.
+    transport = _RawTransport(gzip.compress(b"\0" * 50_000_000), {"content-encoding": "gzip"})
+    browser = _Browser(httpx.AsyncClient(transport=transport, follow_redirects=False))
+    with pytest.raises(StepFailed, match="larger than"):
+        await browser.request("GET", f"{APP}/")
+    assert transport.seen[0].headers["accept-encoding"] == "identity"
+
+
+async def test_probe_inflates_a_small_gzip_stream() -> None:
+    transport = _RawTransport(gzip.compress(b"hello page"), {"content-encoding": "gzip"})
+    browser = _Browser(httpx.AsyncClient(transport=transport, follow_redirects=False))
+    resp = await browser.request("GET", f"{APP}/")
+    assert resp.text == "hello page"
+
+
 # -------------------------------------------------------------- subprocess
 
 

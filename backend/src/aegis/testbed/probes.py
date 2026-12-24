@@ -19,6 +19,7 @@ import json
 import re
 import secrets
 import time
+import zlib
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -34,6 +35,9 @@ REQUEST_TIMEOUT_S = 10.0
 # A testbed page is tens of KB; anything near this is a fault or an attack on
 # the agent's memory, so the step fails rather than buffering it.
 MAX_BODY_BYTES = 2_000_000
+# One request, connect to last byte. The per-read timeout alone lets a server
+# drip bytes forever.
+REQUEST_DEADLINE_S = 30.0
 VOTE_TO_DB_S = 15.0
 _PRODUCT = re.compile(r'href="[^"]*/product/([A-Z0-9]{6,})"')
 
@@ -84,21 +88,65 @@ class _Browser:
         raise StepFailed("too many redirects")
 
 
+async def _read_body(resp: httpx.Response) -> list[bytes]:
+    if not isinstance(resp.stream, httpx.AsyncByteStream) or hasattr(resp, "_content"):
+        # Already in memory (in-process transports read the body themselves),
+        # so only the cap is left to apply. Network responses never take this.
+        if len(resp.content) > MAX_BODY_BYTES:
+            raise StepFailed(f"response larger than {MAX_BODY_BYTES} bytes", resp.status_code)
+        return [resp.content]
+    encoding = resp.headers.get("content-encoding", "identity").strip().lower()
+    if encoding in ("gzip", "x-gzip"):
+        inflater: zlib._Decompress | None = zlib.decompressobj(16 + zlib.MAX_WBITS)
+    elif encoding == "deflate":
+        inflater = zlib.decompressobj()
+    elif encoding in ("", "identity"):
+        inflater = None
+    else:
+        raise StepFailed(f"unsupported content encoding {encoding[:20]}", resp.status_code)
+    chunks: list[bytes] = []
+    size = 0
+
+    def take(data: bytes) -> None:
+        nonlocal size
+        size += len(data)
+        if size > MAX_BODY_BYTES:
+            raise StepFailed(f"response larger than {MAX_BODY_BYTES} bytes", resp.status_code)
+        chunks.append(data)
+
+    async for raw in resp.aiter_raw():
+        if inflater is None:
+            take(raw)
+            continue
+        data = raw
+        while data:
+            # max_length bounds what one call may inflate to.
+            take(inflater.decompress(data, MAX_BODY_BYTES - size + 1))
+            data = inflater.unconsumed_tail
+    if inflater is not None:
+        take(inflater.flush())
+    return chunks
+
+
 async def read_capped(client: httpx.AsyncClient, req: httpx.Request) -> httpx.Response:
-    """Send ``req`` and read at most ``MAX_BODY_BYTES`` of the decoded body."""
-    resp = await client.send(req, stream=True)
+    """Send ``req`` and read at most ``MAX_BODY_BYTES`` of the decoded body.
+
+    The probe asks for an uncompressed body. A server that compresses anyway
+    is decoded here, incrementally and capped, so a small compressed bomb
+    cannot inflate past the cap inside one chunk. The whole exchange has one
+    deadline.
+    """
+    req.headers["Accept-Encoding"] = "identity"
     try:
-        chunks: list[bytes] = []
-        size = 0
-        async for chunk in resp.aiter_bytes():
-            size += len(chunk)
-            if size > MAX_BODY_BYTES:
-                raise StepFailed(f"response larger than {MAX_BODY_BYTES} bytes",
-                                 resp.status_code)
-            chunks.append(chunk)
-    finally:
-        await resp.aclose()
-    # The body is already decoded, so drop the encoding headers or the copy
+        async with asyncio.timeout(REQUEST_DEADLINE_S):
+            resp = await client.send(req, stream=True)
+            try:
+                chunks = await _read_body(resp)
+            finally:
+                await resp.aclose()
+    except TimeoutError:
+        raise StepFailed(f"no complete response in {REQUEST_DEADLINE_S:.0f}s") from None
+    # The body is decoded here, so drop the encoding headers or the copy
     # would decode it again.
     headers = [(k, v) for k, v in resp.headers.multi_items()
                if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")]
