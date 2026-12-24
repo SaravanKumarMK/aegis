@@ -6,10 +6,11 @@ from typing import Any
 
 import pytest
 import yaml
-from tb_fakes import FakeDocker, started, wait_job
+from tb_fakes import FakeDocker, SourceAwareProbe, no_sleep, started, wait_job
 
 from aegis.contracts.testbed import Edit, JobStatus, PatchRequest, Phase, RollbackRequest
 from aegis.core.errors import NotFoundError
+from aegis.testbed.config import AgentSettings
 from aegis.testbed.patches import PatchRejected, prepare
 from aegis.testbed.service import Busy, TestbedAgent, WrongPhase
 from aegis.testbed.workspace import PathRejected
@@ -63,7 +64,7 @@ async def test_patch_test_runs_an_isolated_candidate_and_tears_it_down(
     original = docker.compose
 
     async def capture(project: str, files: Any, args: Any, *, timeout_s: float) -> Any:
-        if project.startswith("aegis-cand-") and args[0] == "build":
+        if args[0] == "build" and any(a.startswith("cand-") for a in args[1:]):
             configs.append(yaml.safe_load(files[0].read_text()))
         return await original(project, files, args, timeout_s=timeout_s)
 
@@ -71,19 +72,31 @@ async def test_patch_test_runs_an_isolated_candidate_and_tears_it_down(
     job = await wait_job(agent, agent.patch_test(PatchRequest(run_id="r1", edits=[GOOD])))
     assert job.status is JobStatus.DONE, job.error
     cfg = configs[0]
-    assert cfg["networks"] == {"cand": {"name": cfg["name"], "internal": True}}
+    # One Docker group: the candidate runs inside the live project.
+    assert cfg["name"] == "aegis-testbed"
+    network = f"aegis-testbed-cand-{job.job_id}"
+    assert cfg["networks"] == {"cand": {"name": network, "internal": True}}
     for name, svc in cfg["services"].items():
+        assert name.startswith("cand-"), name
         assert "ports" not in svc and "volumes" not in svc, name
-        assert svc["networks"] == {"cand": {}}
+        # The original name stays reachable as an alias inside the copy.
+        assert svc["networks"] == {"cand": {"aliases": [name.removeprefix("cand-")]}}
+        deps = svc.get("depends_on") or []
+        assert all(d.startswith("cand-") for d in deps), (name, deps)
         assert svc["mem_limit"] and svc["cpus"] <= 0.5
         env = svc.get("environment") or {}
         assert not any(k.startswith("AEGIS") for k in env)
-    assert cfg["services"]["vote"]["build"]["context"].endswith("vote")
-    assert "build" not in cfg["services"]["result"]
+    assert cfg["services"]["cand-vote"]["build"]["context"].endswith("vote")
+    assert "build" not in cfg["services"]["cand-result"]
     # The live tree is untouched by a test.
     assert "Lions" not in agent.ws.read_text("voting", "vote/app.py")
-    project = cfg["name"]
-    assert any(c[:3] == ("compose", project, c[2]) and "down" in c for c in docker.calls)
+    # Teardown removes the candidate's services and network, never the project:
+    # the live testbed keeps running.
+    assert any(c[:2] == ("compose", "aegis-testbed") and "rm" in c for c in docker.calls)
+    assert not any(c[:2] == ("compose", "aegis-testbed") and "down" in c for c in docker.calls)
+    assert ("cli", "network", "rm", network) in docker.calls
+    live = {c.service for c in await agent.stack().containers()}
+    assert live and not any(s.startswith("cand-") for s in live)
     assert docker.connected == []  # detached again
     assert not (agent.ws.scratch_root / job.job_id).exists()
     assert job.result["ok"] is True and job.result["tests"][0]["detail"].startswith("skipped")
@@ -142,3 +155,20 @@ async def test_logs_are_capped_and_scoped(agent: TestbedAgent) -> None:
     assert len(logs.lines) == 400
     with pytest.raises(NotFoundError):
         await agent.logs("aegis-testbed-agent", 10)
+
+
+async def test_restart_adopts_the_running_testbed_and_drops_stale_candidates(
+    settings: AgentSettings, docker: FakeDocker
+) -> None:
+    # Both testbeds share the project aegis-testbed, so the running app service,
+    # not the project name, says which one is up. A candidate copy left by a
+    # patch test cut short must not survive the restart.
+    docker.up_projects["aegis-testbed"] = {"vote", "result", "db", "cand-vote"}
+    a = TestbedAgent(settings, docker, probe_fn=SourceAwareProbe(), sleep=no_sleep)
+    await a.startup()
+    try:
+        assert a.active is not None and a.active.id == "voting"
+        assert a.phase is Phase.RUNNING
+        assert ("cli", "rm", "-f", "-v", "aegis-testbed-cand-vote") in docker.calls
+    finally:
+        await a.shutdown()

@@ -2,8 +2,9 @@
 # Host ports: web 3300, api 8300, proxy 8090, postgres 55433, each overridable
 # (AEGIS_WEB_PORT, AEGIS_API_PORT, AEGIS_PROXY_PORT, AEGIS_PG_PORT). The runner
 # and the testbed agent are internal only.
-# Testbeds are separate compose projects (aegis-tb-voting, aegis-tb-boutique)
-# started by the testbed agent and attached to the fixed-name network aegis-edge.
+# Docker shows Aegis as exactly two groups: this project, `aegis`, and
+# `aegis-testbed`, the one demo app the testbed agent runs (both testbeds use
+# that project name; one runs at a time) attached to the network aegis-edge.
 
 name: aegis
 

@@ -118,7 +118,11 @@ def agent(request: pytest.FixtureRequest) -> Iterator[Agent]:
     if EDGE not in _docker("network", "ls", "--format", "{{.Name}}").split():
         _docker("network", "create", EDGE)
     _docker("rm", "-f", NAME, check=False)
-    _docker("run", "-d", "--name", NAME, "--network", EDGE, "-p", f"127.0.0.1:{PORT}:8002",
+    _docker("run", "-d", "--name", NAME,
+            # Grouped under the aegis project in Docker, like the real agent.
+            "--label", "com.docker.compose.project=aegis",
+            "--label", "com.docker.compose.service=testbed-agent-docker-test",
+            "--network", EDGE, "-p", f"127.0.0.1:{PORT}:8002",
             "-v", "/var/run/docker.sock:/var/run/docker.sock",
             "-e", f"AEGIS_SIGNING_KEYS={KEYS}", "-e", f"AEGIS_AGENT_CONTAINER={NAME}", IMAGE)
     a = Agent()
@@ -138,7 +142,7 @@ def agent(request: pytest.FixtureRequest) -> Iterator[Agent]:
         finally:
             _docker("rm", "-fv", NAME, check=False)
             for ref in _docker("images", "--format", "{{.Repository}}:{{.Tag}}").split():
-                if ref.startswith(("aegis-tb-", "aegis-cand")) or ref == IMAGE:
+                if ref.startswith("aegis-testbed/") or ref == IMAGE:
                     _docker("image", "rm", "-f", ref, check=False)
 
 
@@ -159,7 +163,7 @@ def _journey(agent: Agent, testbed: str, run_id: str) -> None:
     before = agent.probe()
     assert before["ok"], before
     time.sleep(10)
-    memory = agent.memory_mb(f"aegis-tb-{testbed}")
+    memory = agent.memory_mb("aegis-testbed")
 
     # Only one testbed at a time.
     other = "boutique" if testbed == "voting" else "voting"

@@ -46,6 +46,15 @@ class ServiceSpec:
         return self.context or self.source_dir
 
 
+PROJECT = "aegis-testbed"
+# Patch-test copies run inside the same project under prefixed service names.
+CANDIDATE_PREFIX = "cand-"
+
+
+def is_candidate(service: str) -> bool:
+    return service.startswith(CANDIDATE_PREFIX)
+
+
 @dataclass(frozen=True, slots=True)
 class TestbedSpec:
     id: str
@@ -60,7 +69,10 @@ class TestbedSpec:
 
     @property
     def project(self) -> str:
-        return f"aegis-tb-{self.id}"
+        # Every testbed runs as the one compose project ``aegis-testbed``, so
+        # Docker shows Aegis as two groups: ``aegis`` and ``aegis-testbed``.
+        # Only one testbed runs at a time, so the name never clashes.
+        return PROJECT
 
     def service(self, name: str) -> ServiceSpec | None:
         return next((s for s in self.services if s.name == name), None)

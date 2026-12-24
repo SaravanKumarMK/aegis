@@ -12,8 +12,7 @@ if errorlevel 1 (
 )
 
 rem Testbeds first: they hold the aegis-edge network open.
-docker compose -p aegis-tb-voting down --remove-orphans >nul 2>&1
-docker compose -p aegis-tb-boutique down --remove-orphans >nul 2>&1
+docker compose -p aegis-testbed down --remove-orphans -v >nul 2>&1
 docker compose down
 echo [aegis] Stopped. Start again with start-aegis.bat
 exit /b 0

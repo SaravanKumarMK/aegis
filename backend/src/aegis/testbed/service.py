@@ -120,8 +120,16 @@ class TestbedAgent:
         self.vault.init()
         try:
             await self.docker.ensure_network(self.settings.edge_network)
+            # All testbeds share one project; the running app service says which.
+            found = await self.docker.containers(catalog.PROJECT)
+            for c in found:
+                if catalog.is_candidate(c.service):
+                    # A patch test cut short by a restart: its copy is not wanted.
+                    await self.docker.cli(["rm", "-f", "-v", c.id], timeout_s=60)
+            running = {c.service for c in found
+                       if c.state == "running" and not catalog.is_candidate(c.service)}
             for spec in catalog.TESTBEDS.values():
-                if any(c.state == "running" for c in await self.docker.containers(spec.project)):
+                if spec.app_service in running:
                     self.active = spec
                     self.phase = Phase.BROKEN if self.vault.has_open() else Phase.RUNNING
                     break

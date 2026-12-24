@@ -1,5 +1,5 @@
 # Aegis compose file for Online Boutique v0.10.8 (upstream ships Kubernetes
-# manifests only). Started by the testbed agent as project `aegis-tb-boutique`.
+# manifests only). Started by the testbed agent as project `aegis-testbed`.
 #
 # Services run the upstream prebuilt release images for a fast start. When a
 # service is broken or patched, the agent writes a compose override (outside
@@ -10,7 +10,7 @@
 # No host bind mounts, no published ports, a memory limit on every container.
 # The distroless images have no shell, so only Redis gets a healthcheck; the
 # agent's user-journey probe is the real readiness signal.
-name: aegis-tb-boutique
+name: aegis-testbed
 
 x-app: &app
   restart: unless-stopped

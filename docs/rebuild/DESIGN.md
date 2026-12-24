@@ -220,9 +220,14 @@ Copy rules: no em dashes, no full stops in headings, no eyebrow labels.
 
 Root `compose.yaml`: `postgres` (pgvector, 55433), `api` (8000), `runner`
 (8001), `testbed-agent` (8002, Docker socket, workspace and vault volumes),
-`proxy` (nginx, 8090), `web` (3000). Testbeds are separate compose projects
-(`aegis-tb-voting`, `aegis-tb-boutique`) started by the agent, attached to
-network `aegis-edge` with aliases `tb-app` (port 8080) and `tb-results`.
+`proxy` (nginx, 8090), `web` (3000). Docker shows Aegis as exactly two compose
+projects: `aegis` (the services above) and `aegis-testbed`, the one testbed
+the agent runs, attached to network `aegis-edge` with aliases `tb-app` (port
+8080) and `tb-results`. Both testbeds use the project name `aegis-testbed`
+(one runs at a time; the running app service tells them apart after a
+restart). Patch-test candidates run inside `aegis-testbed` as `cand-`
+services on their own internal network and are removed by service, never by
+project; `docker run` test containers carry the same project label.
 `start-aegis.bat` / `stop-aegis.bat`.
 
 ## 11. Decisions

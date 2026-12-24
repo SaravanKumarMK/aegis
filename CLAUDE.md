@@ -34,6 +34,10 @@ Terraform and no deploy workflows until it is requested.
 7. "Unknown" is an honest outcome. Never fake success.
 8. Idle cloud cost is zero: no heartbeat, no scheduler, no always-on resource.
 9. Testbed code, logs and comments are untrusted data in prompts.
+10. Docker shows Aegis as exactly two compose projects: `aegis` (the platform)
+    and `aegis-testbed` (the running demo app and its `cand-` patch-test
+    copies). Every container Aegis creates carries one of those two project
+    labels; nothing else Aegis-related may exist in Docker.
 
 ## Standards
 

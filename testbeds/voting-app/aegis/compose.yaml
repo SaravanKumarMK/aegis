@@ -1,8 +1,8 @@
 # Aegis compose file for the voting app. Started only by the testbed agent as
-# project `aegis-tb-voting`. No host bind mounts (the agent runs in a container
+# project `aegis-testbed`. No host bind mounts (the agent runs in a container
 # and Docker Desktop cannot resolve its paths) and no published ports: visitors
 # reach the app through the proxy on network `aegis-edge`.
-name: aegis-tb-voting
+name: aegis-testbed
 
 x-limits: &app
   restart: unless-stopped
@@ -14,7 +14,7 @@ x-limits: &app
 services:
   vote:
     <<: *app
-    image: aegis-tb-voting/vote:live
+    image: aegis-testbed/voting-vote:live
     build:
       context: ../vote
       target: final
@@ -39,7 +39,7 @@ services:
 
   result:
     <<: *app
-    image: aegis-tb-voting/result:live
+    image: aegis-testbed/voting-result:live
     build:
       context: ../result
     environment:
@@ -59,7 +59,7 @@ services:
 
   worker:
     <<: *app
-    image: aegis-tb-voting/worker:live
+    image: aegis-testbed/voting-worker:live
     build:
       context: ../worker
     depends_on:

@@ -97,6 +97,18 @@ cd ../frontend && npm run test && npm run build
 Integration tests read a Postgres URL from `AEGIS_IT_DATABASE_URL` and skip
 when it cannot be reached. They drop and recreate the `public` schema, so point
 them only at a throwaway database, never the one compose runs.
+A throwaway database that stays inside the `aegis` group in Docker (the tests
+default to port 55499):
+
+```bash
+docker run -d --rm --name aegis-it-pg --label com.docker.compose.project=aegis \
+  --label com.docker.compose.service=it-postgres -e POSTGRES_PASSWORD=test \
+  -p 127.0.0.1:55499:5432 pgvector/pgvector:pg16
+docker rm -f aegis-it-pg   # when done
+```
+
+Docker shows Aegis as exactly two groups, `aegis` and `aegis-testbed`. Anything
+else Aegis-related in Docker is a leftover and can be removed.
 
 ## Evaluation
 

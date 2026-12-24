@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
+import yaml
 
 from aegis.contracts.testbed import JobStatus, ProbeResult, ProbeStep
 from aegis.testbed import catalog
@@ -27,6 +28,14 @@ REPO = Path(__file__).resolve().parents[4]
 SOURCES = REPO / "testbeds"
 
 
+def _load(path: Path) -> dict[str, Any]:
+    try:
+        data = yaml.safe_load(Path(path).read_text(encoding="utf-8"))
+    except OSError:
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
 class FakeDocker:
     """Records every call; containers exist for projects that were brought up."""
 
@@ -37,6 +46,8 @@ class FakeDocker:
         self.exec_output = "a"
         self.networks: set[str] = set()
         self.connected: list[str] = []
+        # Extra networks per service, read from the compose file that started it.
+        self.service_networks: dict[str, list[str]] = {}
 
     async def compose(
         self, project: str, files: Sequence[Path], args: Sequence[str], *, timeout_s: float
@@ -45,14 +56,20 @@ class FakeDocker:
         verb = args[0]
         if verb == "build" and any(a in self.build_fails for a in args[1:]):
             return CmdResult(1, "error: build failed")
+        cfg = _load(files[0]) if files else {}
+        defined = list((cfg.get("services") or {}).keys())
         if verb == "up":
-            names = [a for a in args[1:] if not a.startswith("-")]
-            spec = next((t for t in catalog.TESTBEDS.values() if t.project == project), None)
-            if not names and spec is not None:
-                names = [s.name for s in spec.services]
+            names = [a for a in args[1:] if not a.startswith("-")] or defined
             if not names:
                 names = ["vote", "result", "db", "frontend"]
+            nets = [v.get("name", k) for k, v in (cfg.get("networks") or {}).items()
+                    if isinstance(v, dict)]
+            for n in names:
+                self.service_networks[n] = nets
             self.up_projects.setdefault(project, set()).update(names)
+        if verb == "rm":
+            # Like compose: only the services the given file defines.
+            self.up_projects.get(project, set()).difference_update(defined)
         if verb == "down":
             self.up_projects.pop(project, None)
         return CmdResult(0, "ok")
@@ -64,7 +81,9 @@ class FakeDocker:
     async def containers(self, project: str) -> list[ContainerInfo]:
         return [
             ContainerInfo(id=f"{project}-{name}", service=name, state="running", health="none",
-                          restarts=0, ips={project: "10.9.0.2", "aegis-edge": "10.8.0.2"})
+                          restarts=0, ips={project: "10.9.0.2", "aegis-edge": "10.8.0.2",
+                                           **dict.fromkeys(self.service_networks.get(name, []),
+                                                           "10.7.0.2")})
             for name in sorted(self.up_projects.get(project, set()))
         ]
 

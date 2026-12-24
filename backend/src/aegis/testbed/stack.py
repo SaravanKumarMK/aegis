@@ -15,7 +15,7 @@ from typing import Any
 
 import yaml
 
-from aegis.testbed.catalog import Build, ServiceSpec, TestbedSpec
+from aegis.testbed.catalog import CANDIDATE_PREFIX, Build, ServiceSpec, TestbedSpec, is_candidate
 from aegis.testbed.docker_ops import CmdResult, ContainerInfo, Docker
 from aegis.testbed.workspace import Workspace
 
@@ -63,7 +63,7 @@ class Stack:
         return [self.base_file, *([self.override_file] if self.override_file.exists() else [])]
 
     def live_image(self, svc: str) -> str:
-        return f"{self.spec.project}/{svc}:live"
+        return f"{self.spec.project}/{self.spec.id}-{svc}:live"
 
     # ------------------------------------------------- built-from-source set
 
@@ -153,7 +153,9 @@ class Stack:
         return await self.rebuild(svc)
 
     async def containers(self) -> list[ContainerInfo]:
-        return await self.docker.containers(self.spec.project)
+        # Patch-test copies share the project; they are never the live testbed.
+        return [c for c in await self.docker.containers(self.spec.project)
+                if not is_candidate(c.service)]
 
     async def container(self, svc: str) -> ContainerInfo | None:
         return next((c for c in await self.containers() if c.service == svc), None)
@@ -165,25 +167,32 @@ class Stack:
 
         No ports, no volumes, capped memory and CPU, no Aegis environment. The
         patched services build from scratch copies; everything else reuses the
-        images the live project already runs.
+        images the live project already runs. The copy runs inside the live
+        project under ``cand-`` service names, each keeping its original name
+        as a network alias so the services still find one another.
         """
         base = self.base_config()
         built = set(self.built_services())
-        network = f"aegis-cand-{job_id}"
+        network = candidate_network(job_id)
         services: dict[str, Any] = {}
         for name, svc in base.get("services", {}).items():
             s = copy.deepcopy(svc)
-            for key in ("ports", "volumes", "build", "container_name", "extends"):
+            for key in ("ports", "volumes", "build", "container_name", "extends", "links"):
                 s.pop(key, None)
+            deps = s.get("depends_on")
+            if isinstance(deps, list):
+                s["depends_on"] = [candidate_service(d) for d in deps]
+            elif isinstance(deps, dict):
+                s["depends_on"] = {candidate_service(d): v for d, v in deps.items()}
             env = s.get("environment")
             if isinstance(env, dict):
                 s["environment"] = {k: v for k, v in env.items() if not k.startswith("AEGIS")}
-            s["networks"] = {"cand": {}}
+            s["networks"] = {"cand": {"aliases": [name]}}
             s["mem_limit"] = s.get("mem_limit", "256m")
             s["cpus"] = CANDIDATE_CPUS
             spec = self.spec.service(name)
             if name in patched and spec is not None:
-                s["image"] = f"aegis-cand/{self.spec.id}-{name}:{job_id}"
+                s["image"] = self.candidate_image(job_id, name)
                 block = _build_block(spec, patched[name], svc.get("image"))
                 if spec.build is Build.COMPOSE:
                     original = svc.get("build") or {}
@@ -192,15 +201,26 @@ class Stack:
                 s["build"] = block
             elif name in built:
                 s["image"] = self.live_image(name)
-            services[name] = s
+            services[candidate_service(name)] = s
         return {
-            "name": network,
+            "name": self.spec.project,
             "services": services,
             "networks": {"cand": {"name": network, "internal": True}},
         }
 
+    def candidate_image(self, job_id: str, svc: str) -> str:
+        return f"{self.spec.project}/{CANDIDATE_PREFIX}{self.spec.id}-{svc}:{job_id}"
+
     def candidate_images(self, job_id: str, patched: dict[str, Path]) -> list[str]:
-        return [f"aegis-cand/{self.spec.id}-{n}:{job_id}" for n in patched]
+        return [self.candidate_image(job_id, n) for n in patched]
+
+
+def candidate_service(name: str) -> str:
+    return f"{CANDIDATE_PREFIX}{name}"
+
+
+def candidate_network(job_id: str) -> str:
+    return f"aegis-testbed-cand-{job_id}"
 
 
 async def wait_for(predicate: Any, *, timeout_s: float, interval: float = 2.0) -> bool:

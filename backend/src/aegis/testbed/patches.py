@@ -29,10 +29,17 @@ from aegis.contracts.testbed import (
     TestOutcome,
 )
 from aegis.core.errors import ExternalServiceError, ValidationError
-from aegis.testbed.catalog import Build, TestbedSpec, UnitTests
+from aegis.testbed.catalog import CANDIDATE_PREFIX, Build, TestbedSpec, UnitTests
 from aegis.testbed.docker_ops import CmdResult, Docker
 from aegis.testbed.probes import ProbeTarget
-from aegis.testbed.stack import BUILD_TIMEOUT_S, DOWN_TIMEOUT_S, UP_TIMEOUT_S, Stack
+from aegis.testbed.stack import (
+    BUILD_TIMEOUT_S,
+    DOWN_TIMEOUT_S,
+    UP_TIMEOUT_S,
+    Stack,
+    candidate_network,
+    candidate_service,
+)
 from aegis.testbed.workspace import MAX_FILE_BYTES, Workspace, check_relpath, unified_diff
 
 ALLOWED_SUFFIXES = frozenset({".py", ".js", ".cs", ".go", ".java", ".html"})
@@ -138,7 +145,7 @@ class PatchRunner:
             if svc.tests is not UnitTests.GO:
                 out.append(TestOutcome(name=label, ok=True, detail=f"skipped: {svc.tests_note}"))
                 continue
-            tag = f"aegis-cand-test/{self.spec.id}-{name}:{job_id}"
+            tag = f"{self.spec.project}/{CANDIDATE_PREFIX}test-{self.spec.id}-{name}:{job_id}"
             try:
                 built = await self.docker.cli(
                     ["build", "--target", "builder", "-t", tag, str(ctx)], timeout_s=BUILD_TIMEOUT_S
@@ -149,6 +156,9 @@ class PatchRunner:
                     continue
                 ran = await self.docker.cli(
                     ["run", "--rm", "--network", "none", "--memory", "1g", "--cpus", "1",
+                     # Grouped under aegis-testbed in Docker, hidden from live views.
+                     "--label", f"com.docker.compose.project={self.spec.project}",
+                     "--label", f"com.docker.compose.service={CANDIDATE_PREFIX}test-{name}",
                      "-e", "CGO_ENABLED=0", "-e", "GOTOOLCHAIN=local", "-e", "GOPROXY=off",
                      "-e", "GOFLAGS=-mod=readonly", "-w", "/src", tag, "go", "test", "./..."],
                     timeout_s=GO_TEST_TIMEOUT_S,
@@ -160,18 +170,18 @@ class PatchRunner:
                 await self.docker.cli(["image", "rm", "-f", tag], timeout_s=60)
         return out
 
-    async def _candidate_target(self, project: str, network: str) -> ProbeTarget | None:
-        containers = {c.service: c for c in await self.docker.containers(project)}
+    async def _candidate_target(self, network: str) -> ProbeTarget | None:
+        containers = {c.service: c for c in await self.docker.containers(self.spec.project)}
 
         def ip(svc: str | None) -> str | None:
-            c = containers.get(svc or "")
+            c = containers.get(candidate_service(svc)) if svc else None
             return c.ips.get(network) if c else None
 
         app_ip = ip(self.spec.app_service)
         if not app_ip:
             return None
         results_ip = ip(self.spec.results_service)
-        db = containers.get("db")
+        db = containers.get(candidate_service("db"))
         query = None
         if db is not None:
             db_id = db.id
@@ -200,8 +210,12 @@ class PatchRunner:
                     dest = dst / PurePosixPath(rel[len(ctx) + 1 :])
                     dest.write_text(new, encoding="utf-8", newline="")
             patched[name] = dst
-        project = f"aegis-cand-{job_id}"
-        network = project
+        # Same compose project as the live testbed, so Docker shows one group.
+        # Every command names the candidate file and its cand- services only,
+        # and teardown removes those services, never the project.
+        project = self.spec.project
+        network = candidate_network(job_id)
+        cand = [candidate_service(s) for s in patch.services]
         compose_file = scratch / "compose.yaml"
         compose_file.write_text(
             yaml.safe_dump(self.stack.candidate_config(job_id, patched), sort_keys=False),
@@ -212,7 +226,7 @@ class PatchRunner:
         probe_after: ProbeResult | None = None
         build_ok, log_tail, connected = False, "", False
         try:
-            built = await self.docker.compose(project, files, ["build", *patch.services],
+            built = await self.docker.compose(project, files, ["build", *cand],
                                               timeout_s=BUILD_TIMEOUT_S)
             build_ok, log_tail = built.ok, built.tail()
             if build_ok:
@@ -224,7 +238,7 @@ class PatchRunner:
                 else:
                     await self.docker.connect_self(network)
                     connected = True
-                    target = await self._candidate_target(project, network)
+                    target = await self._candidate_target(network)
                     if target is None:
                         probe_after = _failed_probe("candidate front service has no address")
                     else:
@@ -235,8 +249,9 @@ class PatchRunner:
             if connected:
                 with contextlib.suppress(ExternalServiceError):
                     await self.docker.disconnect_self(network)
-            await self.docker.compose(project, files, ["down", "-v", "--remove-orphans", "-t", "2"],
+            await self.docker.compose(project, files, ["rm", "-s", "-f", "-v"],
                                       timeout_s=DOWN_TIMEOUT_S)
+            await self.docker.cli(["network", "rm", network], timeout_s=60)
             for tag in self.stack.candidate_images(job_id, patched):
                 await self.docker.cli(["image", "rm", "-f", tag], timeout_s=60)
             self.ws.drop_scratch(job_id)
