@@ -34,8 +34,12 @@ type State = 'done' | 'active' | 'pending' | 'failed';
 
 export function Timeline({ events, status }: { events: RunEvent[]; status: RunStatus | null }) {
   const groups = new Map<StageKey, RunEvent[]>();
+  // System events (a stopped run, an outage) belong to the stage that was
+  // running when they happened, not to the setup stage.
+  let running: StageKey = 'setup';
   for (const e of events) {
-    const k = stageOf(e.agent);
+    const k: StageKey = e.agent === 'system' ? running : stageOf(e.agent);
+    if (e.agent !== 'system') running = k;
     groups.set(k, [...(groups.get(k) ?? []), e]);
   }
   const order: StageKey[] = ['setup', ...STAGES.map((s) => s.key)];

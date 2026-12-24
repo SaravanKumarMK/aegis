@@ -52,6 +52,22 @@ describe('agent timeline', () => {
     expect(within(stage).getByText(', stopped here')).toBeInTheDocument();
   });
 
+  it('files a stopped-run event under the stage that was running', () => {
+    render(
+      <Timeline
+        status="failed"
+        events={[
+          event(1, { agent: 'detect' }),
+          event(2, { agent: 'test', title: 'Reproducing' }),
+          event(3, { agent: 'system', kind: 'error', title: 'The run stopped', message: 'The demo services stopped answering' }),
+        ]}
+      />,
+    );
+    const test = screen.getByTestId('stage-5');
+    expect(within(test).getByText('The run stopped')).toBeInTheDocument();
+    expect(test).toHaveAttribute('data-state', 'failed');
+  });
+
   it('ticks the stages of a fixed run', () => {
     render(<Timeline status="fixed" events={[event(1, { agent: 'verify' })]} />);
     expect(screen.getByTestId('stage-7')).toHaveAttribute('data-state', 'done');

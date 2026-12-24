@@ -53,6 +53,7 @@ from aegis.core.signing import Keyring, sign
 M = TypeVar("M", bound=BaseModel)
 
 # Bounded waits for long agent jobs. Builds dominate; a break may build up to six times.
+PROBE_TIMEOUT_S = 120.0
 DEADLINES_S = {"break": 1500.0, "patch_test": 900.0, "patch_apply": 900.0,
                "rollback": 600.0, "reset": 300.0}
 HEALTH_TTL_S = 20.0
@@ -249,7 +250,10 @@ class TestbedClient:
         return await self._get(AgentState, "/v1/state")
 
     async def probe(self) -> ProbeResult:
-        return ProbeResult.model_validate(await self.http.post_json("/v1/probe"))
+        # The agent bounds a journey at 90 s; a broken app routinely takes 30 s
+        # or more, so the default request timeout would end the run.
+        resp = await self.http.request("POST", "/v1/probe", timeout_s=PROBE_TIMEOUT_S)
+        return ProbeResult.model_validate(resp.json())
 
     async def samples(self, since: float = 0.0) -> Samples:
         return await self._get(Samples, "/v1/samples", since=since)

@@ -4,6 +4,7 @@ and the phase after a failed break."""
 
 from __future__ import annotations
 
+import asyncio
 import gzip
 import sys
 from collections.abc import Sequence
@@ -23,6 +24,7 @@ from aegis.contracts.testbed import (
     RollbackRequest,
 )
 from aegis.testbed import catalog
+from aegis.testbed import service as service_module
 from aegis.testbed.docker_ops import _OUTPUT_CAP, CmdResult, run_process
 from aegis.testbed.patches import PatchRejected, PatchRunner, prepare
 from aegis.testbed.probes import MAX_BODY_BYTES, StepFailed, _Browser
@@ -209,3 +211,20 @@ async def test_break_failing_after_the_vault_write_leaves_phase_broken(
     job = await wait_job(agent, agent.break_(BreakRequest(run_id="run1", allow_llm=False)))
     assert job.status is JobStatus.FAILED
     assert agent.vault.has_open() and agent.phase is Phase.BROKEN
+
+
+async def test_a_hung_journey_comes_back_as_a_failed_check(
+    agent: TestbedAgent, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # A broken app can stall every step; the probe must answer within its own
+    # deadline (below the control plane's timeout) instead of timing the run out.
+    await started(agent)
+    monkeypatch.setattr(service_module, "PROBE_DEADLINE_S", 0.05)
+
+    async def stalls(testbed_id: str, target: Any) -> Any:
+        await asyncio.sleep(5)
+
+    agent.probe_fn = stalls
+    result = await agent.probe()
+    assert result.ok is False
+    assert "did not finish" in result.steps[0].detail

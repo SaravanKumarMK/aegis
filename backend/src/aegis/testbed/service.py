@@ -22,6 +22,7 @@ from aegis.contracts.testbed import (
     PatchRequest,
     Phase,
     ProbeResult,
+    ProbeStep,
     ProgressStep,
     Reveal,
     RollbackRequest,
@@ -59,6 +60,8 @@ log = get_logger(__name__)
 HEALTHY_TIMEOUT_S = 180.0
 FIRST_PROBE_TIMEOUT_S = 240.0
 RECOVER_TIMEOUT_S = 180.0
+# Below the control plane's probe timeout (clients/testbed.py PROBE_TIMEOUT_S).
+PROBE_DEADLINE_S = 90.0
 MAX_LOG_TAIL = 400
 _PROBING = frozenset({Phase.RUNNING, Phase.BROKEN, Phase.BREAKING, Phase.PATCHING})
 
@@ -222,7 +225,15 @@ class TestbedAgent:
 
     async def probe_live(self) -> ProbeResult:
         spec = self._require_active()
-        result = await self.probe_fn(spec.id, self._target(spec))
+        try:
+            # A broken app can make every step wait out its own deadline; the
+            # whole journey still answers in bounded time, as a failed check.
+            result = await asyncio.wait_for(self.probe_fn(spec.id, self._target(spec)),
+                                            timeout=PROBE_DEADLINE_S)
+        except TimeoutError:
+            result = ProbeResult(ok=False, at=time.time(), steps=[ProbeStep(
+                name="user journey", ok=False,
+                detail=f"the journey did not finish in {PROBE_DEADLINE_S:.0f}s")])
         self.prober.record(result)
         return result
 
