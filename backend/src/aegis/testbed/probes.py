@@ -28,8 +28,10 @@ from urllib.parse import urljoin, urlsplit
 import httpx
 
 from aegis.contracts.testbed import ProbeResult, ProbeStep, Sample
+from aegis.core.logging import get_logger
 from aegis.testbed.docker_ops import CmdResult
 
+log = get_logger(__name__)
 DbQuery = Callable[[str], Awaitable[CmdResult]]
 REQUEST_TIMEOUT_S = 10.0
 # A testbed page is tens of KB; anything near this is a fault or an attack on
@@ -106,6 +108,7 @@ async def _read_body(resp: httpx.Response) -> list[bytes]:
         raise StepFailed(f"unsupported content encoding {encoding[:20]}", resp.status_code)
     chunks: list[bytes] = []
     size = 0
+    raw_size = 0
 
     def take(data: bytes) -> None:
         nonlocal size
@@ -114,17 +117,26 @@ async def _read_body(resp: httpx.Response) -> list[bytes]:
             raise StepFailed(f"response larger than {MAX_BODY_BYTES} bytes", resp.status_code)
         chunks.append(data)
 
-    async for raw in resp.aiter_raw():
-        if inflater is None:
-            take(raw)
-            continue
-        data = raw
-        while data:
-            # max_length bounds what one call may inflate to.
-            take(inflater.decompress(data, MAX_BODY_BYTES - size + 1))
-            data = inflater.unconsumed_tail
-    if inflater is not None:
-        take(inflater.flush())
+    try:
+        async for raw in resp.aiter_raw():
+            raw_size += len(raw)
+            if raw_size > MAX_BODY_BYTES:
+                raise StepFailed(f"response larger than {MAX_BODY_BYTES} bytes",
+                                 resp.status_code)
+            if inflater is None:
+                take(raw)
+                continue
+            if inflater.eof:
+                break  # trailing bytes after the stream end are ignored
+            data = raw
+            while data and not inflater.eof:
+                # max_length bounds what one call may inflate to.
+                take(inflater.decompress(data, MAX_BODY_BYTES - size + 1))
+                data = inflater.unconsumed_tail
+        if inflater is not None and not inflater.eof:
+            take(inflater.flush())
+    except zlib.error:
+        raise StepFailed("corrupt compressed body", resp.status_code) from None
     return chunks
 
 
@@ -385,6 +397,9 @@ class Prober:
                 try:
                     result = await asyncio.wait_for(self._probe(), timeout=60)
                 except TimeoutError:
+                    result = None
+                except Exception as exc:  # one bad probe must not end monitoring
+                    log.warning("background probe failed", error=type(exc).__name__)
                     result = None
                 if result is not None:
                     self.record(result)

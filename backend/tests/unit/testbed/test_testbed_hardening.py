@@ -101,6 +101,13 @@ async def test_probe_refuses_a_decompression_bomb() -> None:
     assert transport.seen[0].headers["accept-encoding"] == "identity"
 
 
+async def test_probe_fails_a_corrupt_gzip_body_cleanly() -> None:
+    transport = _RawTransport(b"\x1f\x8b\x08\x00not really gzip", {"content-encoding": "gzip"})
+    browser = _Browser(httpx.AsyncClient(transport=transport, follow_redirects=False))
+    with pytest.raises(StepFailed, match="corrupt"):
+        await browser.request("GET", f"{APP}/")
+
+
 async def test_probe_inflates_a_small_gzip_stream() -> None:
     transport = _RawTransport(gzip.compress(b"hello page"), {"content-encoding": "gzip"})
     browser = _Browser(httpx.AsyncClient(transport=transport, follow_redirects=False))
