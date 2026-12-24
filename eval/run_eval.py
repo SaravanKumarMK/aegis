@@ -35,7 +35,18 @@ class Client:
         return {"X-Aegis-Session": self.token} if self.token else {}
 
     def get(self, path: str) -> Any:
-        r = self.http.get(path, headers=self._headers())
+        # GETs are idempotent: ride out a dropped connection or a brief restart
+        # (bounded) instead of abandoning a run that is still going.
+        for attempt in range(6):
+            try:
+                r = self.http.get(path, headers=self._headers())
+                if r.status_code < 500:
+                    r.raise_for_status()
+                    return r.json()
+            except httpx.TransportError:
+                if attempt == 5:
+                    raise
+            time.sleep(min(2 ** attempt, 15))
         r.raise_for_status()
         return r.json()
 
