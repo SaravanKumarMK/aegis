@@ -44,4 +44,21 @@ describe('agent timeline', () => {
     expect(screen.getByTestId('stage-6')).toHaveAttribute('data-state', 'active');
     expect(screen.getByText(/Waiting for you to approve or reject/)).toBeInTheDocument();
   });
+
+  it.each(['rejected', 'cancelled', 'failed'] as const)('marks where a %s run stopped instead of ticking it', (status) => {
+    render(<Timeline status={status} events={[event(1, { agent: 'test' }), event(2, { agent: 'approve' })]} />);
+    const stage = screen.getByTestId('stage-6');
+    expect(stage).toHaveAttribute('data-state', 'failed');
+    expect(within(stage).getByText(', stopped here')).toBeInTheDocument();
+  });
+
+  it('ticks the stages of a fixed run', () => {
+    render(<Timeline status="fixed" events={[event(1, { agent: 'verify' })]} />);
+    expect(screen.getByTestId('stage-7')).toHaveAttribute('data-state', 'done');
+  });
+
+  it('does not fade the text of stages not yet started', () => {
+    render(<Timeline status="investigating" events={[event(1, { agent: 'investigate' })]} />);
+    expect(screen.getByTestId('stage-3').querySelector('.opacity-60')).toBeNull();
+  });
 });

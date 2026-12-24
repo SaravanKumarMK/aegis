@@ -13,6 +13,9 @@ export class ApiError extends Error {
   }
 }
 
+/** A run that does not exist will not appear later, so polling for it stops. */
+export const isNotFound = (e: unknown): boolean => e instanceof ApiError && e.status === 404;
+
 export function getToken(): string | null {
   try {
     return window.sessionStorage.getItem(TOKEN_KEY);
@@ -83,10 +86,23 @@ export async function ensureSession(): Promise<string> {
   }
 }
 
-/** A mutation. Every one needs the session header, so get one first if missing. */
-export async function apiAction<T = { ok: boolean }>(path: string, body?: unknown): Promise<T> {
+/** A mutation. Every one needs the session header, so get one first if missing.
+ *  ``renew`` retries once under a fresh session when the old one expired. Only
+ *  start, break and reset pass it: an approval must come from the session that
+ *  watched the fix, so it is never resent under a new one. */
+export async function apiAction<T = { ok: boolean }>(
+  path: string,
+  body?: unknown,
+  { renew = false }: { renew?: boolean } = {},
+): Promise<T> {
   if (!getToken()) await ensureSession();
-  return request<T>('POST', path, body ?? {});
+  try {
+    return await request<T>('POST', path, body ?? {});
+  } catch (e) {
+    if (!(renew && e instanceof ApiError && e.code === 'SESSION_EXPIRED')) throw e;
+    await ensureSession();
+    return request<T>('POST', path, body ?? {});
+  }
 }
 
 export async function endSession(): Promise<void> {

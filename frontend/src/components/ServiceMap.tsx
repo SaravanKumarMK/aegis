@@ -21,7 +21,8 @@ function markFor(name: string, diagnosed: string | null | undefined, states: Ser
   return null;
 }
 
-function Node({ name, sub, mark }: { name: string; sub?: string; mark: Mark }) {
+/** `known` is false when there is no live state for the service: its dot stays neutral, not green. */
+function Node({ name, sub, mark, known }: { name: string; sub?: string; mark: Mark; known: boolean }) {
   return (
     <div
       data-testid={`svc-${name}`}
@@ -34,7 +35,10 @@ function Node({ name, sub, mark }: { name: string; sub?: string; mark: Mark }) {
       <div className="flex items-center gap-2">
         <span
           aria-hidden
-          className={cx('size-2 shrink-0 rounded-full', mark && mark !== 'fixed' ? 'pulse bg-[var(--broken)]' : 'bg-[var(--healthy)]')}
+          className={cx(
+            'size-2 shrink-0 rounded-full',
+            mark && mark !== 'fixed' ? 'pulse bg-[var(--broken)]' : mark === 'fixed' || known ? 'bg-[var(--healthy)]' : 'bg-[var(--idle)]',
+          )}
         />
         <span className="truncate font-medium">{name}</span>
       </div>
@@ -74,6 +78,7 @@ export function ServiceMap({
   diagnosed?: string | null;
 }) {
   const lang = new Map(services.map((s) => [s.name, s.language]));
+  const known = (name: string) => !!states?.some((x) => x.name === name);
   const describe = `Map of the ${testbedId === 'voting' ? 'voting app' : 'shop'} services` +
     (diagnosed ? `. The agents think ${diagnosed} is broken` : '');
 
@@ -85,7 +90,7 @@ export function ServiceMap({
           {names.map((n, i) => (
             <li key={n} className="contents">
               <div className={compact ? undefined : 'md:flex-1'}>
-                <Node name={n} sub={[VOTING_ROLE[n], lang.get(n)].filter(Boolean).join(', ')} mark={markFor(n, diagnosed, states, fixed)} />
+                <Node name={n} sub={[VOTING_ROLE[n], lang.get(n)].filter(Boolean).join(', ')} mark={markFor(n, diagnosed, states, fixed)} known={known(n)} />
               </div>
               {i < names.length - 1 && (
                 <>
@@ -105,14 +110,14 @@ export function ServiceMap({
   return (
     <figure aria-label={describe}>
       <div className="mx-auto max-w-xs">
-        <Node name="frontend" sub={['The shop website', front?.language].filter(Boolean).join(', ')} mark={markFor('frontend', diagnosed, states, fixed)} />
+        <Node name="frontend" sub={['The shop website', front?.language].filter(Boolean).join(', ')} mark={markFor('frontend', diagnosed, states, fixed)} known={known('frontend')} />
       </div>
       <div aria-hidden className="mx-auto h-5 w-px bg-[var(--line)]" />
       <p className="mb-2 text-center text-xs text-muted">calls each of these</p>
       <ul className={cx('grid grid-cols-2 gap-2', !compact && 'sm:grid-cols-3 lg:grid-cols-5')}>
         {rest.map((s) => (
           <li key={s.name}>
-            <Node name={s.name} sub={s.language} mark={markFor(s.name, diagnosed, states, fixed)} />
+            <Node name={s.name} sub={s.language} mark={markFor(s.name, diagnosed, states, fixed)} known={known(s.name)} />
           </li>
         ))}
       </ul>

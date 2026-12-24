@@ -24,7 +24,8 @@ import type { Analytics } from '@/lib/types';
 
 export function AnalyticsPage() {
   const q = useQuery({ queryKey: ['analytics'], queryFn: () => apiGet<Analytics>('/analytics'), refetchInterval: 30_000 });
-  if (q.isError)
+  // A failed refetch keeps the numbers already shown.
+  if (q.isLoadingError)
     return (
       <Frame>
         <p className="text-muted">Analytics could not be loaded because Aegis did not answer. This page retries every 30 seconds.</p>

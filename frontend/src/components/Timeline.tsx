@@ -49,7 +49,8 @@ export function Timeline({ events, status }: { events: RunEvent[]; status: RunSt
     const i = order.indexOf(k);
     if (status === 'fixed') return groups.has(k) || i <= currentIdx ? 'done' : 'pending';
     if (i < currentIdx) return 'done';
-    if (i === currentIdx) return terminal ? (status === 'failed' ? 'failed' : 'done') : 'active';
+    // Every terminal status but fixed (handled above) stopped the run here.
+    if (i === currentIdx) return terminal ? 'failed' : 'active';
     return 'pending';
   };
 
@@ -109,7 +110,7 @@ function StageItem({
         </span>
         <span aria-hidden className="w-px flex-1 bg-[var(--line)]" />
       </div>
-      <div className={cx('pb-6', state === 'pending' && 'opacity-60')}>
+      <div className="pb-6">
         <h3 className="text-lg">
           {label}
           <span className="sr-only">, {STATE_WORD[state]}</span>

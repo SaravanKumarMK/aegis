@@ -6,11 +6,12 @@ import { useRouter } from 'next/navigation';
 import { useState } from 'react';
 
 import { AppLinks } from '@/components/AppLinks';
+import { OfflineBanner } from '@/components/Banners';
 import { ServiceMap } from '@/components/ServiceMap';
 import { Term } from '@/components/Term';
 import { apiAction, ApiError, ensureSession } from '@/lib/api';
 import { cx, duration } from '@/lib/format';
-import { useCanAct, useRun } from '@/lib/hooks';
+import { useCanAct, useRun, useStatus } from '@/lib/hooks';
 import type { Status, TestbedInfo } from '@/lib/types';
 
 function byLanguage(t: TestbedInfo): [string, string[]][] {
@@ -39,11 +40,15 @@ function useAction() {
   return { pending, error, run };
 }
 
+const APP_UP = new Set(['running', 'breaking', 'broken', 'patching']);
+
 export function DemoView() {
   const { canAct, reason, status } = useCanAct();
   const action = useAction();
+  const { isError } = useStatus();
 
   if (!status) {
+    if (isError) return <OfflineBanner />;
     return (
       <div aria-busy="true" className="min-h-[28rem]">
         <h1 className="text-3xl sm:text-4xl">Demo</h1>
@@ -68,7 +73,9 @@ export function DemoView() {
       </>
     );
   }
-  if (tb.phase !== 'running') {
+  // The app stays up while it is being broken, is broken or is being patched,
+  // so those phases show the running view, not the start progress.
+  if (!APP_UP.has(tb.phase)) {
     return (
       <>
         <Starting status={status} info={info} canAct={canAct} action={action} />
@@ -149,7 +156,7 @@ function Picker({ status, canAct, reason, action }: { status: Status; canAct: bo
           onClick={() =>
             action.run('start', async () => {
               await ensureSession();
-              await apiAction('/demo/start', { testbed_id: choice });
+              await apiAction('/demo/start', { testbed_id: choice }, { renew: true });
             })
           }
         >
@@ -263,7 +270,7 @@ function Running({
             className="btn btn-primary"
             disabled={!canAct || noModel || action.pending !== null}
             onClick={async () => {
-              const res = await action.run('break', () => apiAction<{ run_id: string }>('/demo/break'));
+              const res = await action.run('break', () => apiAction<{ run_id: string }>('/demo/break', undefined, { renew: true }));
               if (res?.run_id) router.push(`/live/${res.run_id}`);
             }}
           >
@@ -310,7 +317,7 @@ function ResetButton({ canAct, action, label }: { canAct: boolean; action: Actio
       type="button"
       className="btn btn-quiet"
       disabled={!canAct || action.pending !== null}
-      onClick={() => action.run('reset', () => apiAction('/demo/reset'))}
+      onClick={() => action.run('reset', () => apiAction('/demo/reset', undefined, { renew: true }))}
     >
       {action.pending === 'reset' ? 'Resetting' : label}
     </button>

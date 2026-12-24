@@ -3,7 +3,7 @@
 import { useQuery, type Query } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 
-import { apiGet, qs } from './api';
+import { apiGet, isNotFound, qs } from './api';
 import type { EventsResponse, RunDetail, RunEvent, RunStatus, Status, Strip } from './types';
 import { TERMINAL } from './types';
 
@@ -42,7 +42,8 @@ export function useRun(id: string) {
     queryKey: ['run', id],
     queryFn: () => apiGet<RunDetail>(`/runs/${encodeURIComponent(id)}`),
     enabled: id !== '',
-    refetchInterval: (q) => (q.state.data && TERMINAL.has(q.state.data.status) ? false : backoff(3000, q.state.fetchFailureCount)),
+    refetchInterval: (q) =>
+      (q.state.data && TERMINAL.has(q.state.data.status)) || isNotFound(q.state.error) ? false : backoff(3000, q.state.fetchFailureCount),
     retry: 0,
   });
 }
@@ -64,6 +65,10 @@ export function useRunEvents(id: string) {
     let failures = 0;
     last.current = 0;
     setEvents([]);
+    // Nothing from the previous run may leak into this one.
+    setStatus(null);
+    setStrip(null);
+    setError(null);
 
     const tick = async () => {
       if (!alive) return;
@@ -88,6 +93,7 @@ export function useRunEvents(id: string) {
         if (!alive) return;
         failures += 1;
         setError(e as Error);
+        if (isNotFound(e)) return;
       }
       timer = setTimeout(tick, backoff(1500, failures));
     };

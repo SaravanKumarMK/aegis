@@ -2,6 +2,7 @@
 
 import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
+import { useEffect, useRef } from 'react';
 
 import { AppLinks } from '@/components/AppLinks';
 import { Diff } from '@/components/Diff';
@@ -9,7 +10,7 @@ import { SamplesChart } from '@/components/LazyCharts';
 import { ProbeTable } from '@/components/ProbeTable';
 import { StageBars } from '@/components/StageBars';
 import { Term } from '@/components/Term';
-import { apiGet, ApiError } from '@/lib/api';
+import { apiGet, ApiError, isNotFound } from '@/lib/api';
 import { duration, humanise, TESTBED_NAMES, when } from '@/lib/format';
 import { stripView } from '@/lib/strip';
 import { samplesTakeaway } from '@/lib/takeaways';
@@ -27,16 +28,29 @@ export function ReportView({ id }: { id: string }) {
   const report = useQuery({
     queryKey: ['report', id],
     queryFn: () => apiGet<Report>(`/runs/${encodeURIComponent(id)}/report`),
-    refetchInterval: (q) => (q.state.data && TERMINAL.has(q.state.data.status) ? false : 5000),
+    refetchInterval: (q) => ((q.state.data && TERMINAL.has(q.state.data.status)) || isNotFound(q.state.error) ? false : 5000),
     retry: 0,
   });
+  const live = report.data ? !TERMINAL.has(report.data.status) : null;
   const samples = useQuery({
     queryKey: ['samples', id],
     queryFn: () => apiGet<Samples>(`/runs/${encodeURIComponent(id)}/samples`),
+    refetchInterval: live ? 5000 : false,
     retry: 0,
   });
+  // Samples keep arriving until the run ends, so fetch once more when it does.
+  const { refetch: refetchSamples } = samples;
+  const wasLive = useRef(false);
+  useEffect(() => {
+    if (live) wasLive.current = true;
+    else if (live === false && wasLive.current) {
+      wasLive.current = false;
+      void refetchSamples();
+    }
+  }, [live, refetchSamples]);
 
-  if (report.error) {
+  // A failed refetch keeps the report already shown.
+  if (report.isLoadingError) {
     const missing = report.error instanceof ApiError && report.error.status === 404;
     return (
       <div>

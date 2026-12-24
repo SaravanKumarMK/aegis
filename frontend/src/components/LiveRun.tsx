@@ -86,7 +86,8 @@ export function LiveRun({ id }: { id: string }) {
         </p>
       )}
 
-      {r && runStatus === 'awaiting_approval' && (
+      {/* The feed can move ahead of a stale `r`; show approve only once the run itself has a patch waiting. */}
+      {r?.status === 'awaiting_approval' && r.patch && runStatus === 'awaiting_approval' && (
         <div className="mt-8">
           <ApprovalPanel run={r} canAct={canAct} reason={reason} />
         </div>

@@ -185,15 +185,15 @@ function RunRows({ q, testbed, status }: { q: string; testbed: string; status: s
 }
 
 interface Paged {
-  isError: boolean;
+  isLoadingError: boolean;
   isPending: boolean;
   hasNextPage: boolean;
   isFetchingNextPage: boolean;
   fetchNextPage: () => unknown;
 }
 
-function Rows({ res, count, empty, children }: { res: Paged; count: number; empty: string; children: React.ReactNode }) {
-  if (res.isError) return <p className="text-muted">The log could not be loaded because Aegis did not answer. Try the search again in a moment.</p>;
+export function Rows({ res, count, empty, children }: { res: Paged; count: number; empty: string; children: React.ReactNode }) {
+  if (res.isLoadingError) return <p className="text-muted">The log could not be loaded because Aegis did not answer. Try the search again in a moment.</p>;
   if (res.isPending) return <div aria-busy="true" className="min-h-[16rem]" />;
   if (!count) return <p className="panel p-6 text-muted">{empty}</p>;
   return (

@@ -28,7 +28,7 @@ export function StatusStripView({ status, unreachable }: { status: Status | unde
       role="status"
       aria-live="polite"
       data-testid="status-strip"
-      className="text-white transition-colors duration-500"
+      className="strip text-white transition-colors duration-500"
       style={{ background: view.tone }}
     >
       <div className="mx-auto flex max-w-6xl flex-wrap items-center gap-x-6 gap-y-2 px-4 py-3 sm:px-8">
@@ -60,5 +60,5 @@ export function StatusStripView({ status, unreachable }: { status: Status | unde
 
 export function StatusStrip() {
   const { data, isError } = useStatus();
-  return <StatusStripView status={data} unreachable={isError && !data} />;
+  return <StatusStripView status={data} unreachable={isError} />;
 }

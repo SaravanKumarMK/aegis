@@ -3,21 +3,22 @@
 import { useQuery } from '@tanstack/react-query';
 import Link from 'next/link';
 
+import { OfflineBanner } from '@/components/Banners';
 import { LiveRun } from '@/components/LiveRun';
 import { apiGet } from '@/lib/api';
 import { useStatus } from '@/lib/hooks';
 import type { RunSummary } from '@/lib/types';
 
 export function LiveIndex() {
-  const { data: status } = useStatus();
+  const { data: status, isError } = useStatus();
   const last = useQuery({
     queryKey: ['runs', 'last'],
     queryFn: () => apiGet<{ runs: RunSummary[] }>('/runs?limit=1'),
     enabled: !!status && !status.active_run_id,
   });
 
-  if (!status) return <div aria-busy="true" className="min-h-[20rem]" />;
-  if (status.active_run_id) return <LiveRun id={status.active_run_id} />;
+  if (!status) return isError ? <OfflineBanner /> : <div aria-busy="true" className="min-h-[20rem]" />;
+  if (status.active_run_id) return <LiveRun key={status.active_run_id} id={status.active_run_id} />;
 
   const prev = last.data?.runs[0];
   return (

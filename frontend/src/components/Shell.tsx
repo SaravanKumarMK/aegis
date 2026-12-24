@@ -23,7 +23,7 @@ export function Shell({ children }: { children: React.ReactNode }) {
         Skip to content
       </a>
       <header className="border-b border-[var(--line)] bg-[var(--paper)]">
-        <nav aria-label="Main" className="mx-auto flex max-w-6xl items-center gap-1 px-4 py-3 sm:gap-2 sm:px-8">
+        <nav aria-label="Main" className="mx-auto flex max-w-6xl flex-wrap items-center gap-1 px-4 py-3 sm:gap-2 sm:px-8">
           <Link href="/" className="mr-auto font-[family-name:var(--font-display)] text-lg font-bold tracking-tight">
             Aegis
           </Link>

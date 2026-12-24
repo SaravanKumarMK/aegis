@@ -75,6 +75,11 @@ h3 {
   outline-offset: 2px;
   border-radius: 6px;
 }
+
+/* The status band can be the focus colour (Fixing), so its links ring in white. */
+.strip :focus-visible {
+  outline-color: #fff;
+}
 }
 
 @layer components {

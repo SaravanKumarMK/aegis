@@ -1,9 +1,10 @@
-import { render, screen } from '@testing-library/react';
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { act, render, screen } from '@testing-library/react';
 import { describe, expect, it, vi } from 'vitest';
 
 import { analytics } from '@/test/fixtures';
 
-import { AnalyticsView } from './AnalyticsView';
+import { AnalyticsPage, AnalyticsView } from './AnalyticsView';
 
 vi.mock('@/components/LazyCharts', () => ({ GroupedBars: () => <div data-testid="chart" />, SamplesChart: () => null }));
 
@@ -39,5 +40,28 @@ describe('analytics empty states', () => {
     expect(screen.getAllByTestId('chart')).toHaveLength(2);
     expect(screen.getByText('Wrong port faults are the hardest so far: 1 of 2 fixed')).toBeInTheDocument();
     expect(screen.getByText('All runs so far used the Voting app, and 1 of 2 were fixed')).toBeInTheDocument();
+  });
+});
+
+describe('analytics refetch', () => {
+  it('keeps the loaded numbers when a later refetch fails', async () => {
+    vi.stubGlobal(
+      'fetch',
+      vi
+        .fn()
+        .mockResolvedValueOnce(new Response(JSON.stringify(analytics()), { status: 200 }))
+        .mockResolvedValue(new Response('{}', { status: 500 })),
+    );
+    const client = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+    render(
+      <QueryClientProvider client={client}>
+        <AnalyticsPage />
+      </QueryClientProvider>,
+    );
+    const empty = 'No runs yet. Break an app on the Demo screen to see results here';
+    expect(await screen.findByText(empty)).toBeInTheDocument();
+    await act(() => client.refetchQueries({ queryKey: ['analytics'] }));
+    expect(screen.getByText(empty)).toBeInTheDocument();
+    expect(screen.queryByText(/Analytics could not be loaded/)).not.toBeInTheDocument();
   });
 });
