@@ -417,7 +417,9 @@ class TestbedAgent:
             try:
                 result = await breaker.run(req.run_id, allow_llm=req.allow_llm)
             except Exception:
-                self.phase = Phase.RUNNING
+                # Failing after the vault write (say, recreating the apps) leaves
+                # the fault in place, so the testbed is broken, not running.
+                self.phase = Phase.BROKEN if self.vault.has_open() else Phase.RUNNING
                 raise
             self.phase = Phase.BROKEN
             return result.model_dump()

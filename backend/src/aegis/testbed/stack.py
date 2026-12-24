@@ -24,6 +24,7 @@ UP_TIMEOUT_S = 300.0
 DOWN_TIMEOUT_S = 180.0
 PULL_TIMEOUT_S = 1500.0
 CANDIDATE_CPUS = 0.5
+CANDIDATE_PIDS = 256
 
 
 def _build_block(spec: ServiceSpec, context: Path, base_image: str | None) -> dict[str, Any]:
@@ -190,6 +191,9 @@ class Stack:
             s["networks"] = {"cand": {"aliases": [name]}}
             s["mem_limit"] = s.get("mem_limit", "256m")
             s["cpus"] = CANDIDATE_CPUS
+            # Agent-written code runs here: no fork bombs, no setuid escalation.
+            s["pids_limit"] = CANDIDATE_PIDS
+            s["security_opt"] = sorted({*s.get("security_opt", []), "no-new-privileges:true"})
             spec = self.spec.service(name)
             if name in patched and spec is not None:
                 s["image"] = self.candidate_image(job_id, name)

@@ -22,7 +22,7 @@ import time
 from collections import deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlsplit
 
 import httpx
 
@@ -31,6 +31,9 @@ from aegis.testbed.docker_ops import CmdResult
 
 DbQuery = Callable[[str], Awaitable[CmdResult]]
 REQUEST_TIMEOUT_S = 10.0
+# A testbed page is tens of KB; anything near this is a fault or an attack on
+# the agent's memory, so the step fails rather than buffering it.
+MAX_BODY_BYTES = 2_000_000
 VOTE_TO_DB_S = 15.0
 _PRODUCT = re.compile(r'href="[^"]*/product/([A-Z0-9]{6,})"')
 
@@ -57,21 +60,55 @@ class _Browser:
     async def request(
         self, method: str, url: str, data: dict[str, str] | None = None, *, body: str | None = None
     ) -> httpx.Response:
+        origin = urlsplit(url)[:2]
         for _ in range(6):
             headers: dict[str, str] = {}
             if self.cookies:
                 headers["Cookie"] = "; ".join(f"{k}={v}" for k, v in self.cookies.items())
-            resp = await self.client.request(method, url, data=data, content=body,
-                                             headers=headers)
+            req = self.client.build_request(method, url, data=data, content=body,
+                                            headers=headers)
+            resp = await read_capped(self.client, req)
             for name, value in resp.cookies.items():
                 self.cookies[name] = value
             if resp.status_code in (301, 302, 303, 307, 308) and "location" in resp.headers:
                 url = urljoin(url, resp.headers["location"])
+                # Testbed code is untrusted: a redirect must not walk the probe
+                # out of the testbed (SSRF), least of all a 307 replaying a POST.
+                if urlsplit(url)[:2] != origin:
+                    raise StepFailed(f"redirect leaves {origin[0]}://{origin[1]}",
+                                     resp.status_code)
                 if resp.status_code != 307:
                     method, data, body = "GET", None, None
                 continue
             return resp
         raise StepFailed("too many redirects")
+
+
+async def read_capped(client: httpx.AsyncClient, req: httpx.Request) -> httpx.Response:
+    """Send ``req`` and read at most ``MAX_BODY_BYTES`` of the decoded body."""
+    resp = await client.send(req, stream=True)
+    try:
+        chunks: list[bytes] = []
+        size = 0
+        async for chunk in resp.aiter_bytes():
+            size += len(chunk)
+            if size > MAX_BODY_BYTES:
+                raise StepFailed(f"response larger than {MAX_BODY_BYTES} bytes",
+                                 resp.status_code)
+            chunks.append(chunk)
+    finally:
+        await resp.aclose()
+    # The body is already decoded, so drop the encoding headers or the copy
+    # would decode it again.
+    headers = [(k, v) for k, v in resp.headers.multi_items()
+               if k.lower() not in ("content-encoding", "content-length", "transfer-encoding")]
+    return httpx.Response(resp.status_code, headers=headers, content=b"".join(chunks),
+                          request=req)
+
+
+async def _fetch(client: httpx.AsyncClient, url: str, post: str | None = None) -> httpx.Response:
+    method = "GET" if post is None else "POST"
+    return await read_capped(client, client.build_request(method, url, content=post))
 
 
 class _Journey:
@@ -112,16 +149,16 @@ def _expect(resp: httpx.Response, *needles: str) -> str:
 
 async def _socketio_scores(client: httpx.AsyncClient, base: str) -> str:
     url = f"{base}/socket.io/?EIO=4&transport=polling"
-    r = await client.get(url)
+    r = await _fetch(client, url)
     if r.status_code != 200 or not r.text.startswith("0"):
         raise StepFailed(f"socket.io handshake HTTP {r.status_code}", r.status_code)
     sid = json.loads(r.text[1:])["sid"]
-    r = await client.post(f"{url}&sid={sid}", content="40")
+    r = await _fetch(client, f"{url}&sid={sid}", post="40")
     if r.status_code != 200:
         raise StepFailed(f"socket.io connect HTTP {r.status_code}", r.status_code)
     deadline = time.monotonic() + 6
     while time.monotonic() < deadline:
-        r = await client.get(f"{url}&sid={sid}")
+        r = await _fetch(client, f"{url}&sid={sid}")
         if r.status_code != 200:
             raise StepFailed(f"socket.io poll HTTP {r.status_code}", r.status_code)
         for packet in r.text.split("\x1e"):

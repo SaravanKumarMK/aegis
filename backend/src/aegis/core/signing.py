@@ -28,6 +28,11 @@ HEADER_NONCE = "X-Aegis-Nonce"
 HEADER_SIGNATURE = "X-Aegis-Signature"
 
 MAX_SKEW_S = 300
+# The nonce cache lives in memory, so a restart forgets it. Requests signed
+# before this verifier started could then be replayed within the skew window;
+# refusing them costs a caller one retry after a restart. The grace absorbs a
+# request signed just before start and clock jitter between processes.
+START_GRACE_S = 5
 _MIN_SECRET_BYTES = 32
 _MAX_NONCES = 20_000
 
@@ -104,9 +109,12 @@ class NonceCache:
 
 
 class Verifier:
-    def __init__(self, keyring: Keyring, nonces: NonceCache | None = None) -> None:
+    def __init__(
+        self, keyring: Keyring, nonces: NonceCache | None = None, *, started: float | None = None
+    ) -> None:
         self._keyring = keyring
         self._nonces = nonces or NonceCache()
+        self._started = started if started is not None else time.time()
 
     def verify(
         self,
@@ -133,14 +141,16 @@ class Verifier:
             ts_val = int(ts)
         except ValueError as exc:
             raise AuthenticationError("bad timestamp", code="BAD_SIGNATURE") from exc
-        if abs(now - ts_val) > MAX_SKEW_S:
+        if abs(now - ts_val) > MAX_SKEW_S or ts_val < self._started - START_GRACE_S:
             raise AuthenticationError("stale request", code="STALE_REQUEST")
         if not 16 <= len(nonce) <= 128:
             raise AuthenticationError("bad nonce", code="BAD_SIGNATURE")
         expected = hmac.new(
             secret, canonical(method, path, ts, nonce, body), hashlib.sha256
         ).hexdigest()
-        if not hmac.compare_digest(expected, sig):
+        # Bytes, not str: compare_digest raises TypeError on non-ASCII text,
+        # which would be an unauthenticated 500.
+        if not hmac.compare_digest(expected.encode(), sig.encode("utf-8", "replace")):
             raise AuthenticationError("signature mismatch", code="BAD_SIGNATURE")
         # Checked last so a forged request cannot burn a legitimate nonce.
         if not self._nonces.check_and_add(nonce, now):

@@ -215,11 +215,13 @@ class Workspace:
     # -------------------------------------------------------------- snapshots
 
     def snapshot(self, run_id: str, tb: str, rels: list[str]) -> None:
+        # A second apply in the same run keeps the first copy of each file:
+        # rollback must restore the state before any patch, not after the first.
         dst = self.snapshot_root / run_id
-        if dst.exists():
-            shutil.rmtree(dst)
         for rel in rels:
             target = dst / rel
+            if target.exists():
+                continue
             target.parent.mkdir(parents=True, exist_ok=True)
             shutil.copy2(self.resolve(tb, rel), target)
 

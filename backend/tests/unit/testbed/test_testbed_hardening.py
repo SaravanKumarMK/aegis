@@ -1,0 +1,175 @@
+"""Security hardening of the testbed agent: probe redirects and body caps,
+bounded subprocess output, the Go test container, snapshots, test-file edits
+and the phase after a failed break."""
+
+from __future__ import annotations
+
+import gzip
+import sys
+from collections.abc import Sequence
+from pathlib import Path
+from typing import Any
+
+import httpx
+import pytest
+from tb_fakes import FakeDocker, started, wait_job
+
+from aegis.contracts.testbed import (
+    BreakRequest,
+    Edit,
+    JobStatus,
+    PatchRequest,
+    Phase,
+    RollbackRequest,
+)
+from aegis.testbed import catalog
+from aegis.testbed.docker_ops import _OUTPUT_CAP, CmdResult, run_process
+from aegis.testbed.patches import PatchRejected, PatchRunner, prepare
+from aegis.testbed.probes import MAX_BODY_BYTES, StepFailed, _Browser
+from aegis.testbed.service import TestbedAgent
+
+APP = "http://tb-app:8080/app"
+
+
+def _browser(handler: Any) -> _Browser:
+    return _Browser(httpx.AsyncClient(transport=httpx.MockTransport(handler),
+                                      follow_redirects=False))
+
+
+# ------------------------------------------------------------------ probes
+
+
+async def test_probe_refuses_a_redirect_off_the_testbed() -> None:
+    seen: list[str] = []
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        seen.append(str(req.url))
+        return httpx.Response(307, headers={"location": "http://169.254.169.254/latest"})
+
+    with pytest.raises(StepFailed, match="redirect leaves"):
+        await _browser(handler).request("POST", f"{APP}/", {"vote": "a"})
+    assert seen == [f"{APP}/"]  # the POST body never went anywhere else
+
+
+async def test_probe_follows_a_same_origin_redirect() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.url.path == "/app/":
+            return httpx.Response(302, headers={"location": "/app/home"})
+        return httpx.Response(200, text="home")
+
+    resp = await _browser(handler).request("GET", f"{APP}/")
+    assert resp.status_code == 200 and resp.text == "home"
+
+
+async def test_probe_fails_an_oversized_body() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"x" * (MAX_BODY_BYTES + 1))
+
+    with pytest.raises(StepFailed, match="larger than"):
+        await _browser(handler).request("GET", f"{APP}/")
+
+
+async def test_probe_body_cap_counts_decoded_bytes_and_keeps_cookies() -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=gzip.compress(b"hello page"),
+                              headers={"content-encoding": "gzip", "set-cookie": "s=1; Path=/"})
+
+    browser = _browser(handler)
+    resp = await browser.request("GET", f"{APP}/")
+    assert resp.text == "hello page" and browser.cookies == {"s": "1"}
+
+
+# -------------------------------------------------------------- subprocess
+
+
+async def test_run_process_keeps_a_bounded_tail() -> None:
+    # 4 MB of output: only the last _OUTPUT_CAP characters come back.
+    code = "import sys; sys.stdout.write('x' * 4_000_000 + 'END'); sys.stdout.flush()"
+    result = await run_process([sys.executable, "-c", code], timeout_s=60)
+    assert result.ok
+    assert len(result.output) == _OUTPUT_CAP and result.output.endswith("xEND")
+
+
+# ------------------------------------------------------------ go test run
+
+
+class _HangingRun(FakeDocker):
+    """``docker run`` times out, as a hung ``go test`` would."""
+
+    async def cli(self, args: Sequence[str], *, timeout_s: float) -> CmdResult:
+        self.calls.append(("cli", *args))
+        return CmdResult(124, "timed out") if args[0] == "run" else CmdResult(0, "ok")
+
+
+async def test_go_test_container_is_confined_and_always_removed(
+    agent: TestbedAgent, tmp_path: Path
+) -> None:
+    docker = _HangingRun()
+    spec = catalog.TESTBEDS["boutique"]
+
+    async def never(*_: Any) -> Any:
+        raise AssertionError("no probe in a unit test run")
+
+    runner = PatchRunner(spec, agent.ws, agent.stack(spec), docker,
+                         live_probe=never, target_probe=never)
+    out = await runner._unit_tests("job1", {"frontend": tmp_path})
+    assert out[0].ok is False
+    run = next(c for c in docker.calls if c[:2] == ("cli", "run"))
+    name = "aegis-testbed-cand-test-job1-frontend"
+    for flag in (["--name", name], ["--pids-limit", "256"], ["--cap-drop", "ALL"],
+                 ["--security-opt", "no-new-privileges"], ["--network", "none"]):
+        i = run.index(flag[0])
+        assert list(run[i:i + 2]) == flag
+    assert "com.docker.compose.project=aegis-testbed" in run
+    rm = docker.calls.index(("cli", "rm", "-f", name))
+    assert rm > docker.calls.index(run)
+
+
+# ---------------------------------------------------------------- patches
+
+
+@pytest.mark.parametrize("path", [
+    "vote/test_app.py", "vote/app_test.py", "result/server.test.js",
+    "result/views/app.spec.js", "worker/WorkerTests.cs", "worker/VoteTest.java",
+    "src/frontend/handlers_test.go",
+])
+async def test_prepare_refuses_test_files(agent: TestbedAgent, path: str) -> None:
+    await started(agent)
+    with pytest.raises(PatchRejected, match="test files"):
+        prepare(agent.active, agent.ws,  # type: ignore[arg-type]
+                [Edit(path=path, search="a", replace="b")])
+
+
+async def test_second_apply_keeps_the_first_snapshot(agent: TestbedAgent) -> None:
+    await started(agent)
+    first = Edit(path="vote/app.py", search="option_a = os.getenv('OPTION_A', \"Cats\")",
+                 replace="option_a = os.getenv('OPTION_A', \"Lions\")")
+    second = Edit(path="vote/app.py", search="\"Lions\")", replace="\"Tigers\")")
+    pristine = agent.ws.read_text("voting", "vote/app.py")
+    for edit in (first, second):
+        job = await wait_job(agent, agent.patch_apply(PatchRequest(run_id="r1", edits=[edit])))
+        assert job.status is JobStatus.DONE, job.error
+    assert "Tigers" in agent.ws.read_text("voting", "vote/app.py")
+    job = await wait_job(agent, agent.rollback(RollbackRequest(run_id="r1")))
+    assert job.status is JobStatus.DONE, job.error
+    assert agent.ws.read_text("voting", "vote/app.py") == pristine
+
+
+# ------------------------------------------------------------------ break
+
+
+async def test_break_failing_after_the_vault_write_leaves_phase_broken(
+    agent: TestbedAgent, docker: FakeDocker
+) -> None:
+    await started(agent)
+    original = docker.compose
+
+    async def fail_recreate(project: str, files: Any, args: Any, *, timeout_s: float) -> Any:
+        if "--force-recreate" in args and len(args) > 6:  # every app at once, not one
+            return CmdResult(1, "error")
+        return await original(project, files, args, timeout_s=timeout_s)
+
+    docker.compose = fail_recreate  # type: ignore[method-assign]
+    job = await wait_job(agent, agent.break_(BreakRequest(run_id="run1", allow_llm=False)))
+    assert job.status is JobStatus.FAILED
+    assert agent.vault.has_open() and agent.phase is Phase.BROKEN

@@ -47,6 +47,11 @@ _FORBIDDEN = re.compile(
     r"(?i)dockerfile|compose|package(-lock)?\.json|go\.(mod|sum)|requirements|\.csproj|"
     r"\.sln|gradle|pom\.xml|\.lock|yarn"
 )
+# A patch that edits the tests could make them pass by weakening them, so
+# test files are never patchable.
+_TEST_FILE = re.compile(
+    r"(_test\.go|_test\.py|\.test\.js|\.spec\.js|Test\.java|Tests\.cs)$|^test_.*\.py$"
+)
 GO_TEST_TIMEOUT_S = 600.0
 CANDIDATE_PROBE_S = 180.0
 LIVE_PROBE_S = 150.0
@@ -72,6 +77,8 @@ def prepare(spec: TestbedSpec, ws: Workspace, edits: list[Edit]) -> PreparedPatc
         p = check_relpath(e.path)
         if p.suffix not in ALLOWED_SUFFIXES or _FORBIDDEN.search(p.name) or p.parts[0] == "aegis":
             raise PatchRejected(f"{e.path}: only application source files may be patched")
+        if _TEST_FILE.search(p.name):
+            raise PatchRejected(f"{e.path}: test files may not be patched; fix the code instead")
         svc = spec.service_for_path(e.path)
         if svc is None or svc.build is Build.NONE:
             raise PatchRejected(f"{e.path}: not inside a service of this testbed")
@@ -146,6 +153,8 @@ class PatchRunner:
                 out.append(TestOutcome(name=label, ok=True, detail=f"skipped: {svc.tests_note}"))
                 continue
             tag = f"{self.spec.project}/{CANDIDATE_PREFIX}test-{self.spec.id}-{name}:{job_id}"
+            # Named, so a CLI timeout that leaves it running can still be removed.
+            container = f"{self.spec.project}-{CANDIDATE_PREFIX}test-{job_id}-{name}"
             try:
                 built = await self.docker.cli(
                     ["build", "--target", "builder", "-t", tag, str(ctx)], timeout_s=BUILD_TIMEOUT_S
@@ -155,7 +164,9 @@ class PatchRunner:
                                            detail="test stage did not build: " + built.tail(1200)))
                     continue
                 ran = await self.docker.cli(
-                    ["run", "--rm", "--network", "none", "--memory", "1g", "--cpus", "1",
+                    ["run", "--rm", "--name", container, "--network", "none",
+                     "--memory", "1g", "--cpus", "1", "--pids-limit", "256",
+                     "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
                      # Grouped under aegis-testbed in Docker, hidden from live views.
                      "--label", f"com.docker.compose.project={self.spec.project}",
                      "--label", f"com.docker.compose.service={CANDIDATE_PREFIX}test-{name}",
@@ -167,6 +178,7 @@ class PatchRunner:
                                        detail=("go test ./... passed\n" if ran.ok else "")
                                        + ran.tail(1500)))
             finally:
+                await self.docker.cli(["rm", "-f", container], timeout_s=60)
                 await self.docker.cli(["image", "rm", "-f", tag], timeout_s=60)
         return out
 

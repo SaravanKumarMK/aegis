@@ -85,13 +85,28 @@ async def run_process(
         cwd=str(cwd) if cwd else None,
     )
     try:
-        out, _ = await asyncio.wait_for(proc.communicate(), timeout=timeout_s)
+        out = await asyncio.wait_for(_read_tail(proc), timeout=timeout_s)
     except TimeoutError:
         proc.kill()
         await proc.wait()
         return CmdResult(124, f"timed out after {timeout_s:.0f}s")
     text = strip_ansi(out.decode("utf-8", errors="replace"))
     return CmdResult(proc.returncode or 0, text[-_OUTPUT_CAP:])
+
+
+async def _read_tail(proc: asyncio.subprocess.Process) -> bytes:
+    """Drain stdout keeping only the last bytes: a build log can run to
+    hundreds of MB, and only its tail is ever shown."""
+    assert proc.stdout is not None
+    # Twice the cap, so ANSI codes stripped later still leave a full tail.
+    keep = 2 * _OUTPUT_CAP
+    tail = bytearray()
+    while chunk := await proc.stdout.read(65_536):
+        tail += chunk
+        if len(tail) > keep:
+            del tail[:-keep]
+    await proc.wait()
+    return bytes(tail)
 
 
 def _cpu_pct(s: dict[str, Any]) -> float | None:

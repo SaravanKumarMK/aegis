@@ -79,7 +79,14 @@ services:
     restart: unless-stopped
 
   testbed-agent:
-    <<: *env
+    # Not the shared env file: the one process with the Docker socket gets
+    # only what it reads (aegis.testbed.config and __main__), no database URL.
+    environment:
+      AEGIS_SIGNING_KEYS: ${AEGIS_SIGNING_KEYS:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      GOOGLE_API_KEY: ${GOOGLE_API_KEY:-}
+      AEGIS_GEMINI_MODEL: ${AEGIS_GEMINI_MODEL:-}
+      AEGIS_PROBE_INTERVAL_S: ${AEGIS_PROBE_INTERVAL_S:-5}
     build:
       # Repo root: the image carries testbeds/ as pristine sources. The
       # allow-list in backend/Dockerfile.testbed-agent.dockerignore applies.

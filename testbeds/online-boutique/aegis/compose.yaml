@@ -15,6 +15,12 @@ name: aegis-testbed
 x-app: &app
   restart: unless-stopped
   cpus: 0.5
+  # Testbed code is untrusted: no setuid escalation, no fork bombs, and no
+  # capabilities (upstream's Kubernetes manifests drop ALL for every service;
+  # redis-cart gets its back, its entrypoint chowns the data and switches user).
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
+  cap_drop: [ALL]
   logging:
     driver: json-file
     options: { max-size: "2m", max-file: "2" }
@@ -134,9 +140,14 @@ services:
       timeout: 3s
       retries: 10
     mem_limit: 64m
+    cap_drop: []
 
 networks:
-  back-tier: {}
+  # Internal: the testbed reaches nothing outside itself. Only the frontend
+  # sits on edge as well, where the proxy and the agent reach it.
+  back-tier: { internal: true }
+  # Not internal: the proxy and the agent join it from project aegis, and
+  # Docker Desktop port publishing needs a network with a gateway.
   edge:
     external: true
     name: aegis-edge

@@ -7,6 +7,11 @@ name: aegis-testbed
 x-limits: &app
   restart: unless-stopped
   cpus: 0.5
+  # Testbed code is untrusted: no setuid escalation, no fork bombs. cap_drop
+  # ALL is set per service, only where the image needs no capabilities (the
+  # redis and postgres entrypoints chown their data and switch user).
+  security_opt: ["no-new-privileges:true"]
+  pids_limit: 256
   logging:
     driver: json-file
     options: { max-size: "2m", max-file: "2" }
@@ -33,6 +38,7 @@ services:
       retries: 3
       start_period: 5s
     mem_limit: 128m
+    cap_drop: [ALL]  # gunicorn on 8080, no privileged port, no user switch
     networks:
       back-tier: {}
       edge: { aliases: [tb-app] }
@@ -53,6 +59,7 @@ services:
       retries: 3
       start_period: 5s
     mem_limit: 128m
+    cap_drop: [ALL]  # node on 8080 under tini, no user switch
     networks:
       back-tier: {}
       edge: { aliases: [tb-results] }
@@ -66,6 +73,7 @@ services:
       redis: { condition: service_healthy }
       db: { condition: service_healthy }
     mem_limit: 192m
+    cap_drop: [ALL]  # outbound connections only
     networks:
       back-tier: {}
 
@@ -97,7 +105,11 @@ services:
       back-tier: {}
 
 networks:
-  back-tier: {}
+  # Internal: the testbed reaches nothing outside itself. Only vote and result
+  # sit on edge as well, where the proxy and the agent reach them.
+  back-tier: { internal: true }
+  # Not internal: the proxy and the agent join it from project aegis, and
+  # Docker Desktop port publishing needs a network with a gateway.
   edge:
     external: true
     name: aegis-edge
