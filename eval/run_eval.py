@@ -160,6 +160,13 @@ def main() -> int:
             time.sleep(5)
         except RuntimeError as exc:
             print(f"reset failed: {exc}", file=sys.stderr)
+    # Free the demo for the next visitor or evaluator now, not after the
+    # 15 minute idle expiry.
+    if c.token:
+        try:
+            c.http.delete("/api/session", headers=c._headers())
+        except httpx.HTTPError as exc:
+            print(f"could not end the session: {exc}", file=sys.stderr)
     return 0
 
 

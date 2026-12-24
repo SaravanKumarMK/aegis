@@ -1,9 +1,10 @@
 # Evaluation
 
 Status on 24 Dec 2026: the evaluation the brief asks for (at least 10 random
-break-and-fix runs per testbed) has **not been completed**. No success rate is
-claimed. This page records what was measured, what failed and how to run the
-rest.
+break-and-fix runs per testbed) is **not complete**. 8 runs were recorded
+through the platform: 7 on the voting app and 1 on Online Boutique. No success
+rate is claimed for the batch the brief asks for. This page records what was
+measured, what failed and how to run the rest.
 
 ## Method
 
@@ -48,11 +49,37 @@ backend/.venv/Scripts/python.exe eval/run_eval.py --testbed boutique --runs 10
   build on a heavily loaded machine), and the run was cancelled when the
   evaluator lost its session. **Outcome: not fixed.**
 
-### Evaluation batch
+### Recorded runs (real Gemini, full local stack)
 
-The first batch of 10 voting runs produced no results: the evaluator treated
-the "demo is being reset" answer as a failure. It now waits. The bad records
-were removed.
+Every run is a line in `eval/results/<testbed>.jsonl`. "Found" is the file
+the agents named; "broken" comes from the report after the run closed.
+
+| Run | Testbed | Broken | Found | Outcome | Time |
+|---|---|---|---|---|---|
+| `run_01MAK3H2V86ZZS51C5NV0WQH2W` | voting | `result/server.js`, wrong env var (mutation) | same file | fixed | 148 s |
+| `run_01MAK4KGCB3G1J1K36SNZK63P6` | voting | `worker/Program.cs`, comparison flip (model) | same file | fixed | 324 s |
+| `run_01MAK4ZTFKJQE1N2RXZ3W8SMJV` | voting | `worker/Program.cs`, serialisation key (mutation) | same file | fixed | 380 s |
+| `run_01MAK5DTV6Q65CAGFYW3SW3QTD` | voting | `vote/app.py`, bad query (model) | `worker/Program.cs` | stopped, TIMEOUT | 1099 s |
+| `run_01MAK7D96F9X1GXMGMKXMNMQWR` | boutique | `src/frontend/main.go`, wrong env var (model) | `src/checkoutservice/main.go` | not fixed, no fix passed its test | 1244 s |
+| `run_01MAK9GR1KYEN3M3KAQZ9BZF2J` | voting | `worker/Program.cs`, comparison flip (model) | same file | fixed | 333 s |
+| `run_01MAK9W996QKZ0TW5JKVYBQ467` | voting | `vote/app.py`, bad query (model) | same file | fixed | 245 s |
+| `run_01MAKA4WC94FF4F6GDDFW4EVVM` | voting | `worker/Program.cs`, comparison flip (model) | same file | fixed | 266 s |
+
+Voting app: 6 of 7 fixed, median 295 s to fixed, 9 to 16 model calls a run.
+Every fixed run named the broken file. Online Boutique: 0 of 1.
+
+Both failures blamed the wrong service. A patch to the wrong service leaves
+the candidate copy broken, so each journey probe on it ran to its deadline.
+The candidate probe loop counted attempts but not wall time, so it outlasted
+the 900 s patch-test job and the voting run stopped with TIMEOUT. The loop now
+stops on the wall clock as well (180 s for a candidate) and returns the last
+failing step; the three runs after that change were all fixed. On Online
+Boutique all three fixes failed their candidate test, so nothing was offered
+for approval, which is the honest outcome.
+
+Earlier, the first batch of 10 voting runs produced no results: the evaluator
+treated the "demo is being reset" answer as a failure. It now waits, and
+those records were removed.
 
 ## Why the batch is missing
 
@@ -70,8 +97,8 @@ confirmation email, so no user journey can see the fault.
 ## Not yet verified
 
 * At least 10 runs per testbed with success rate, time to fix and failure
-  modes.
-* A full Online Boutique run through the platform.
+  modes (7 voting and 1 Online Boutique so far).
+* A fixed Online Boutique run through the platform.
 * The Docker test suite (`pytest -m docker`) and the Postgres integration
   tests on this machine.
 * Patch builds for Java and C# within their deadlines.

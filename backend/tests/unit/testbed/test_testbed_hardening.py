@@ -7,6 +7,7 @@ from __future__ import annotations
 import asyncio
 import gzip
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
 from typing import Any
@@ -21,6 +22,8 @@ from aegis.contracts.testbed import (
     JobStatus,
     PatchRequest,
     Phase,
+    ProbeResult,
+    ProbeStep,
     RollbackRequest,
 )
 from aegis.testbed import catalog
@@ -228,3 +231,34 @@ async def test_a_hung_journey_comes_back_as_a_failed_check(
     result = await agent.probe()
     assert result.ok is False
     assert "did not finish" in result.steps[0].detail
+
+
+async def test_a_still_broken_candidate_is_probed_within_wall_time(
+    agent: TestbedAgent,
+) -> None:
+    # Retries are counted, but each journey on a broken candidate can take 30s,
+    # so the loop must also stop on the wall clock or patch_test outlasts its job.
+    spec = catalog.TESTBEDS["voting"]
+    calls = 0
+
+    async def instant(_: float) -> None:
+        return None
+
+    async def probe() -> ProbeResult:
+        nonlocal calls
+        calls += 1
+        if calls > 1:
+            await asyncio.sleep(5)
+        step = ProbeStep(name="vote", ok=False, detail="500")
+        return ProbeResult(ok=False, at=0.0, steps=[step])
+
+    async def never(*_: Any) -> Any:
+        raise AssertionError("not used")
+
+    runner = PatchRunner(spec, agent.ws, agent.stack(spec), _HangingRun(),
+                         live_probe=never, target_probe=never, sleep=instant)
+    started_at = time.monotonic()
+    result = await runner._until_ok(probe, ["vote"], 0.3)
+    assert time.monotonic() - started_at < 2
+    assert result.ok is False
+    assert result.steps[0].name == "vote"

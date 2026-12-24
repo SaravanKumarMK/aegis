@@ -238,13 +238,25 @@ class TestbedAgent:
         return result
 
     async def _probe_until_ok(self, timeout_s: float, interval: float = 3.0) -> ProbeResult:
-        # Bounded by attempts, not wall time, so the injected sleep governs it.
-        for _ in range(max(1, int(timeout_s // interval))):
-            result = await self.probe_live()
-            if result.ok:
-                return result
-            await self.sleep(interval)
-        return await self.probe_live()
+        last: ProbeResult | None = None
+
+        async def attempts() -> ProbeResult:
+            nonlocal last
+            # Attempts bound it under an injected sleep; the wall clock bounds
+            # it for real, since one journey on a broken app can take 90s.
+            for _ in range(max(1, int(timeout_s // interval))):
+                last = await self.probe_live()
+                if last.ok:
+                    return last
+                await self.sleep(interval)
+            return await self.probe_live()
+
+        try:
+            return await asyncio.wait_for(attempts(), timeout_s)
+        except TimeoutError:
+            return last or ProbeResult(ok=False, at=time.time(), steps=[ProbeStep(
+                name="user journey", ok=False,
+                detail=f"the journey did not pass within {timeout_s:.0f}s")])
 
     async def _all_healthy(self) -> bool:
         spec = self._require_active()

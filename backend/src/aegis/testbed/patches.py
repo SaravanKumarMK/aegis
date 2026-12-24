@@ -132,14 +132,27 @@ class PatchRunner:
 
     async def _until_ok(self, probe: Callable[[], Awaitable[ProbeResult]], services: list[str],
                         timeout_s: float) -> ProbeResult:
-        await self.sleep(self._settle(services))
-        # Bounded by attempts, not wall time, so the injected sleep governs it.
-        for _ in range(max(1, int(timeout_s // 4))):
-            result = await probe()
-            if result.ok:
-                return result
-            await self.sleep(4)
-        return await probe()
+        last: ProbeResult | None = None
+
+        async def attempts() -> ProbeResult:
+            nonlocal last
+            await self.sleep(self._settle(services))
+            # Bounded by attempts so the injected sleep governs tests; the wall
+            # clock below bounds it too, since one journey on a still-broken
+            # candidate can take 30s and 45 of them outlast the job budget.
+            for _ in range(max(1, int(timeout_s // 4))):
+                last = await probe()
+                if last.ok:
+                    return last
+                await self.sleep(4)
+            return await probe()
+
+        try:
+            return await asyncio.wait_for(attempts(), timeout_s)
+        except TimeoutError:
+            return last or ProbeResult(ok=False, at=time.time(), steps=[ProbeStep(
+                name="user journey", ok=False,
+                detail=f"the journey did not pass within {timeout_s:.0f}s")])
 
     # ---------------------------------------------------------------- test
 
